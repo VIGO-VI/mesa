@@ -28,6 +28,10 @@ struct nir_to_msl_ctx {
    unsigned short indentlevel;
    struct io_slot_info inputs_info[NUM_TOTAL_VARYING_SLOTS];
    struct io_slot_info outputs_info[NUM_TOTAL_VARYING_SLOTS];
+   unsigned char *inline_decl;
+   unsigned inline_decl_count;
+   unsigned char *fold;
+   unsigned fold_count;
 };
 
 #define P_IND(ctx, ...)                                                        \
