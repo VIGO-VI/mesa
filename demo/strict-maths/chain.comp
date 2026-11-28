@@ -1,0 +1,27 @@
+#version 450
+//
+// A multiply and an add that the shader asks not to contract.
+//
+// `precise` makes glslang put NoContraction on the operations, so a driver that
+// honours it must round the product before the add, with no fused multiply-add.
+// A driver that emits no `#pragma METAL fp math_mode` scope lets Metal contract
+// them, and the result differs from the separately rounded one.
+//
+// Each invocation reads one (a, b, c) and writes a * b + c.
+
+layout(local_size_x = 8) in;
+
+layout(binding = 0) buffer Triples {
+    vec4 in_data[8];
+    vec4 out_data[8];
+} buf;
+
+void main()
+{
+    uint i = gl_GlobalInvocationID.x;
+    precise float a = buf.in_data[i].x;
+    precise float b = buf.in_data[i].y;
+    precise float c = buf.in_data[i].z;
+    precise float r = a * b + c;
+    buf.out_data[i] = vec4(r, 0.0, 0.0, 0.0);
+}
