@@ -21,6 +21,12 @@ get_stage_string(mesa_shader_stage stage)
    case MESA_SHADER_COMPUTE:
    case MESA_SHADER_TESS_CTRL:
       return "kernel";
+   /* Metal 4's stage attributes. Nothing emits these yet: the extension stays gated off until a mesh function can be
+      written whole, and this only keeps a mesh or task shader from tripping the assert below */
+   case MESA_SHADER_MESH:
+      return "mesh";
+   case MESA_SHADER_TASK:
+      return "object";
    default:
       assert(0);
       return "";
@@ -102,10 +108,29 @@ emit_inputs(struct nir_to_msl_ctx *ctx, nir_shader *shader)
    case MESA_SHADER_FRAGMENT:
       P_IND(ctx, "FragmentIn in [[stage_in]],\n");
       break;
+   case MESA_SHADER_MESH:
+      /* A mesh function takes the mesh by value; it never returns it. It reads the payload that the object function
+         wrote, through the object_data address space. The epilogue needs a thread index, and a second parameter with
+         the same attribute is rejected, so take the one emit_sysvals already made when the shader reads it. */
+      P_IND(ctx, "%s mesh_out,\n", KK_MESH_OUTPUT_TYPE);
+      if (shader->info.task_payload_size)
+         P_IND(ctx, "const object_data %s &payload [[payload]],\n", KK_PAYLOAD_TYPE);
+      if (!BITSET_TEST(shader->info.system_values_read, SYSTEM_VALUE_LOCAL_INVOCATION_INDEX))
+         P_IND(ctx, "uint kk_mesh_tid [[thread_index_in_threadgroup]],\n");
+      break;
+   case MESA_SHADER_TASK:
+      /* The object function writes the payload and carries the grid properties, which takes no attribute */
+      if (shader->info.task_payload_size)
+         P_IND(ctx, "object_data %s &payload [[payload]],\n", KK_PAYLOAD_TYPE);
+      P_IND(ctx, "mesh_grid_properties mgp,\n");
+      break;
    default:
       break;
    }
-   if (!(ctx->disabled_workarounds & BITFIELD64_BIT(19))) {
+   /* Metal rejects a threadgroup-qualified parameter in a mesh function, so workaround 19 has no parameter form
+      there. An object function accepts it. */
+   if (!(ctx->disabled_workarounds & BITFIELD64_BIT(19)) &&
+       shader->info.stage != MESA_SHADER_MESH) {
       P_IND(ctx, "threadgroup uint32_t *kk_wa19_tg [[threadgroup(0)]],\n");
    }
    P_IND(ctx, "constant Buffer &buf0 [[buffer(0)]],\n");
@@ -881,6 +906,23 @@ src_to_packed_load(struct nir_to_msl_ctx *ctx, nir_src *src,
    P(ctx, ")");
 }
 
+/* A vector cast to packed_<type> has an alignment of one component, so Metal
+ * splits every load through it into one load for each component: 4 loads for a
+ * 4-component vector where an aligned cast needs 1. A constant offset that is a
+ * multiple of the vector's own alignment has no such need, so it takes the
+ * non-packed type and one load. Measured on a 4-component load: 4 loads with
+ * packed_uint4, 1 with uint4. */
+static bool
+offset_keeps_alignment(nir_src *offset, uint32_t component_count)
+{
+   if (component_count < 2)
+      return true;
+   if (!nir_src_is_const(*offset))
+      return false;
+   const uint32_t align = component_count * 4u;
+   return (nir_src_as_uint(*offset) & (align - 1u)) == 0;
+}
+
 /* Non-packed types have stricter alignment requirements that packed types.
  * This helps us cast the pointer to a packed type and then it builds the
  * non-packed type for Metal usage.
@@ -892,6 +934,8 @@ src_to_packed_load_offset(struct nir_to_msl_ctx *ctx, nir_src *src,
 {
    if (component_count == 1) {
       P(ctx, "*(%s %s*)((", addressing, type);
+   } else if (offset_keeps_alignment(offset, component_count)) {
+      P(ctx, "%s(*(%s %s*)(", type, addressing, type);
    } else {
       P(ctx, "%s(*(%s packed_%s*)(", type, addressing, type);
    }
@@ -1053,10 +1097,20 @@ memory_modes_to_msl(struct nir_to_msl_ctx *ctx, nir_variable_mode modes)
          P(ctx, "mem_flags::mem_none");
          break;
       case nir_var_mem_shared:
+      case nir_var_mem_task_payload: /* the payload lives in threadgroup memory, as a task's does on the console */
          P(ctx, "mem_flags::mem_threadgroup");
          break;
-      default:
-         UNREACHABLE("bad_memory_mode");
+      default: {
+         /* A space Metal has no memory flag for (a uniform block, a push constant) takes the barrier with no flag: the
+            synchronisation that matters is the one on device or threadgroup memory */
+         static unsigned said;
+         if (!said) {
+            said = 1;
+            fprintf(stderr, "kk: a barrier names memory mode %#x, which has no Metal flag\n", (unsigned)single_mode);
+         }
+         P(ctx, "mem_flags::mem_none");
+         break;
+      }
       }
       requires_or = true;
    }
@@ -1147,6 +1201,54 @@ global_access_qualifier(struct nir_to_msl_ctx *ctx,
       return "volatile device";
    }
    return access & ACCESS_COHERENT ? "coherent device" : "device";
+}
+
+/* A mesh thread, vertex or primitive index is a uint in SPIR-V, and a constant one carries no type in the inference
+   map, so print its value directly instead of asking src_to_msl for an expression */
+static void
+emit_uint_src(struct nir_to_msl_ctx *ctx, nir_src *src)
+{
+   if (nir_src_is_const(*src)) {
+      P(ctx, "%" PRIu64 "u", (uint64_t)nir_src_comp_as_uint(*src, 0));
+   } else {
+      src_to_msl(ctx, src);
+   }
+}
+
+static unsigned
+mesh_corners(nir_shader *shader)
+{
+   switch (shader->info.mesh.primitive_type) {
+   case MESA_PRIM_LINES:
+      return 2;
+   case MESA_PRIM_TRIANGLES:
+      return 3;
+   default:
+      return 1;
+   }
+}
+
+/* The tail of an output store is the same for every stage: the component selection on each side, and the value */
+static void
+emit_output_store_tail(struct nir_to_msl_ctx *ctx, uint32_t dst_num_components,
+                       uint32_t num_components, uint32_t write_mask,
+                       uint32_t component, nir_src *value)
+{
+   if (dst_num_components > 1u) {
+      P(ctx, ".");
+      for (unsigned i = 0; i < num_components; i++)
+         if ((write_mask >> i) & 1)
+            P(ctx, "%c", "xyzw"[component + i]);
+   }
+   P(ctx, " = ");
+   src_to_msl(ctx, value);
+   if (num_components > 1u) {
+      P(ctx, ".");
+      for (unsigned i = 0; i < num_components; i++)
+         if ((write_mask >> i) & 1)
+            P(ctx, "%c", "xyzw"[i]);
+   }
+   P(ctx, ";\n");
 }
 
 static void
@@ -1362,32 +1464,86 @@ intrinsic_to_msl(struct nir_to_msl_ctx *ctx, nir_intrinsic_instr *instr)
       break;
    }
    case nir_intrinsic_store_output: {
-      uint32_t idx = nir_src_as_uint(instr->src[1]);
       nir_io_semantics io = nir_intrinsic_io_semantics(instr);
-      uint32_t location = io.location + idx;
       uint32_t write_mask = nir_intrinsic_write_mask(instr);
       uint32_t component = nir_intrinsic_component(instr);
-      uint32_t dst_num_components = msl_output_num_components(ctx, location);
       uint32_t num_components = instr->num_components;
 
+      if (ctx->shader->info.stage == MESA_SHADER_MESH) {
+         /* A mesh invocation stores into the slot of the vertex or primitive it builds, so that index is a run-time
+            value and cannot go through nir_src_as_uint. The value waits in threadgroup memory until the epilogue
+            hands it to set_vertex or set_primitive. */
+         const bool per_primitive =
+            (ctx->shader->info.per_primitive_outputs >> io.location) & 1u;
+         const uint32_t location = io.location;
+         const uint32_t dst_num_components =
+            msl_output_num_components(ctx, location);
+
+         P(ctx, per_primitive ? "kk_mesh_prim[" : "kk_mesh_vert[");
+         src_to_msl(ctx, &instr->src[1]);
+         P(ctx, "].");
+         msl_output_member_name(ctx, location, component);
+         emit_output_store_tail(ctx, dst_num_components, num_components,
+                                write_mask, component, &instr->src[0]);
+         break;
+      }
+
+      uint32_t idx = nir_src_as_uint(instr->src[1]);
+      uint32_t location = io.location + idx;
+      uint32_t dst_num_components = msl_output_num_components(ctx, location);
+
       msl_output_name(ctx, location, component, false);
-      if (dst_num_components > 1u) {
-         P(ctx, ".");
-         for (unsigned i = 0; i < num_components; i++)
-            if ((write_mask >> i) & 1)
-               P(ctx, "%c", "xyzw"[component + i]);
-      }
-      P(ctx, " = ");
-      src_to_msl(ctx, &instr->src[0]);
-      if (num_components > 1u) {
-         P(ctx, ".");
-         for (unsigned i = 0; i < num_components; i++)
-            if ((write_mask >> i) & 1)
-               P(ctx, "%c", "xyzw"[i]);
-      }
-      P(ctx, ";\n");
+      emit_output_store_tail(ctx, dst_num_components, num_components,
+                             write_mask, component, &instr->src[0]);
       break;
    }
+   case nir_intrinsic_store_per_vertex_output:
+   case nir_intrinsic_store_per_primitive_output: {
+      /* src[] = { value, index, offset }. A mesh invocation names the vertex or primitive it builds at run time, so
+         this is the mesh stage's real store path; store_output above is never used for it. */
+      const bool per_primitive =
+         instr->intrinsic == nir_intrinsic_store_per_primitive_output;
+      nir_io_semantics io = nir_intrinsic_io_semantics(instr);
+      const uint32_t location = io.location;
+      const uint32_t component = nir_intrinsic_component(instr);
+      const uint32_t write_mask = nir_intrinsic_write_mask(instr);
+
+      if (location == VARYING_SLOT_PRIMITIVE_INDICES) {
+         /* Metal takes the triangle indices through set_index, one call for each corner of the primitive */
+         const unsigned corners = mesh_corners(ctx->shader);
+         for (unsigned c = 0; c < corners; c++) {
+            if (!((write_mask >> c) & 1))
+               continue;
+            P(ctx, "mesh_out.set_index((");
+            emit_uint_src(ctx, &instr->src[1]);
+            P(ctx, ")*%u+%u, (", corners, c);
+            src_to_msl(ctx, &instr->src[0]);
+            P(ctx, ").%c);\n", "xyzw"[c]);
+         }
+         break;
+      }
+
+      P(ctx, per_primitive ? "kk_mesh_prim[" : "kk_mesh_vert[");
+      emit_uint_src(ctx, &instr->src[1]);
+      P(ctx, "].");
+      msl_output_member_name(ctx, location, component);
+      emit_output_store_tail(ctx, msl_output_num_components(ctx, location),
+                             instr->num_components, write_mask, component,
+                             &instr->src[0]);
+      break;
+   }
+   case nir_intrinsic_set_vertex_and_primitive_count:
+      /* Metal takes the primitive count at run time; the vertex count comes from the mesh type */
+      P(ctx, "mesh_out.set_primitive_count(");
+      emit_uint_src(ctx, &instr->src[1]);
+      P(ctx, ");\n");
+      break;
+   case nir_intrinsic_launch_mesh_workgroups:
+      /* An object function launches mesh threadgroups through the grid properties, which takes no attribute */
+      P(ctx, "mgp.set_threadgroups_per_grid(uint3(");
+      src_to_msl(ctx, &instr->src[0]);
+      P(ctx, "));\n");
+      break;
    case nir_intrinsic_load_push_constant: {
       const char *ty = msl_type_for_def(ctx->types, &instr->def);
       assert(nir_intrinsic_base(instr) == 0);
@@ -1572,6 +1728,29 @@ intrinsic_to_msl(struct nir_to_msl_ctx *ctx, nir_intrinsic_instr *instr)
       break;
    case nir_intrinsic_store_shared:
       P_IND(ctx, "(*(threadgroup %s*)&shared_data[%u + ",
+            msl_type_for_src(ctx->types, &instr->src[0]),
+            nir_intrinsic_base(instr));
+      src_to_msl(ctx, &instr->src[1]);
+      P(ctx, "])");
+      writemask_to_msl(ctx, nir_intrinsic_write_mask(instr),
+                       instr->num_components);
+      P(ctx, " = ");
+      src_to_msl(ctx, &instr->src[0]);
+      if (instr->src[0].ssa->num_components > 1)
+         writemask_to_msl(ctx, nir_intrinsic_write_mask(instr),
+                          instr->num_components);
+      P(ctx, ";\n");
+      break;
+   /* The payload is raw bytes, so a scalar access is a cast at a byte offset. The object function writes through the
+      object_data address space and the mesh function reads through the same space, const by its parameter. */
+   case nir_intrinsic_load_task_payload:
+      P(ctx, "*(object_data %s*)&payload.data[%u + ",
+        msl_type_for_def(ctx->types, &instr->def), nir_intrinsic_base(instr));
+      src_to_msl(ctx, &instr->src[0]);
+      P(ctx, "];\n");
+      break;
+   case nir_intrinsic_store_task_payload:
+      P_IND(ctx, "(*(object_data %s*)&payload.data[%u + ",
             msl_type_for_src(ctx->types, &instr->src[0]),
             nir_intrinsic_base(instr));
       src_to_msl(ctx, &instr->src[1]);
@@ -2413,9 +2592,44 @@ cf_node_to_metal(struct nir_to_msl_ctx *ctx, nir_cf_node *node)
    }
 }
 
+static const char *
+mesh_local_index_name(nir_shader *shader)
+{
+   return BITSET_TEST(shader->info.system_values_read,
+                      SYSTEM_VALUE_LOCAL_INVOCATION_INDEX)
+             ? "gl_LocalInvocationIndex"
+             : "kk_mesh_tid";
+}
+
+static void
+emit_mesh_epilogue(struct nir_to_msl_ctx *ctx, nir_shader *shader)
+{
+   const unsigned nv = MAX2(shader->info.mesh.max_vertices_out, 1);
+   const unsigned np = MAX2(shader->info.mesh.max_primitives_out, 1);
+   const unsigned threads = MAX2(shader->info.workgroup_size[0], 1);
+   const char *tid = mesh_local_index_name(shader);
+
+   /* The values are shared through threadgroup memory, so one barrier orders the writes of every invocation before
+      any of them reads a slot it did not write itself */
+   P_IND(ctx, "threadgroup_barrier(mem_flags::mem_threadgroup);\n");
+   P_IND(ctx, "for (uint kk_i = %s; kk_i < %u; kk_i += %u) {\n", tid, nv, threads);
+   P_IND(ctx, "   mesh_out.set_vertex(kk_i, kk_mesh_vert[kk_i]);\n");
+   P_IND(ctx, "}\n");
+   if (msl_mesh_has_primitive_outputs(ctx, shader)) {
+      P_IND(ctx, "for (uint kk_i = %s; kk_i < %u; kk_i += %u) {\n", tid, np, threads);
+      P_IND(ctx, "   mesh_out.set_primitive(kk_i, kk_mesh_prim[kk_i]);\n");
+      P_IND(ctx, "}\n");
+   }
+}
+
 static void
 emit_output_return(struct nir_to_msl_ctx *ctx, nir_shader *shader)
 {
+   if (shader->info.stage == MESA_SHADER_MESH) {
+      emit_mesh_epilogue(ctx, shader);
+      return;
+   }
+
    if (shader->info.stage == MESA_SHADER_VERTEX ||
        shader->info.stage == MESA_SHADER_FRAGMENT)
       P_IND(ctx, "return out;\n");
@@ -2618,7 +2832,9 @@ msl_gather_info(struct nir_to_msl_ctx *ctx, struct nir_to_msl_options *options)
    nir_index_ssa_defs(impl);
 
    if (ctx->shader->info.stage == MESA_SHADER_VERTEX ||
-       ctx->shader->info.stage == MESA_SHADER_FRAGMENT) {
+       ctx->shader->info.stage == MESA_SHADER_FRAGMENT ||
+       ctx->shader->info.stage == MESA_SHADER_MESH ||
+       ctx->shader->info.stage == MESA_SHADER_TASK) {
       msl_gather_io_info(ctx, ctx->inputs_info, ctx->outputs_info);
 
       if (ctx->shader->info.stage == MESA_SHADER_FRAGMENT) {
@@ -2654,6 +2870,27 @@ msl_gather_info(struct nir_to_msl_ctx *ctx, struct nir_to_msl_options *options)
    }
 }
 
+/* Marks every value used as an if or a select condition. nir_foreach_use() does not report those for a def that a
+ * pass has left in a register, so the checks built on it say "same block" and the value is declared inline where it is
+ * first written; Metal then rejects every later condition read with "use of undeclared identifier". Walking the CF
+ * tree finds them regardless of what the use list says. */
+static void
+mark_conditions(nir_cf_node *node, bool *force)
+{
+   if (!node)
+      return;
+   if (node->type == nir_cf_node_if) {
+      nir_if *nif = nir_cf_node_as_if(node);
+      if (nif->condition.ssa)
+         force[nif->condition.ssa->index] = true;
+      foreach_list_typed(nir_cf_node, c, node, &nif->then_list) mark_conditions(c, force);
+      foreach_list_typed(nir_cf_node, c, node, &nif->else_list) mark_conditions(c, force);
+   } else if (node->type == nir_cf_node_loop) {
+      nir_loop *loop = nir_cf_node_as_loop(node);
+      foreach_list_typed(nir_cf_node, c, node, &loop->body) mark_conditions(c, force);
+   }
+}
+
 static void
 predeclare_ssa_values(struct nir_to_msl_ctx *ctx, nir_function_impl *impl)
 {
@@ -2662,6 +2899,26 @@ predeclare_ssa_values(struct nir_to_msl_ctx *ctx, nir_function_impl *impl)
       ctx->fold = calloc(impl->ssa_alloc, 1);
       ctx->fold_count = impl->ssa_alloc;
       ctx->inline_decl_count = impl->ssa_alloc;
+   }
+   bool *force_predeclare = calloc(impl->ssa_alloc ? impl->ssa_alloc : 1, 1);
+   if (force_predeclare) {
+      foreach_list_typed(nir_cf_node, node, node, &impl->body)
+         mark_conditions(node, force_predeclare);
+      /* a select's condition is the same hazard, written as cond ? a : b */
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_alu) continue;
+            nir_alu_instr *alu = nir_instr_as_alu(instr);
+            if (alu->op == nir_op_bcsel && alu->src[0].src.ssa)
+               force_predeclare[alu->src[0].src.ssa->index] = true;
+            /* Every bool a shader computes is a candidate condition. A use list that a pass has left in a register can
+               hide the read (the two scans above do not see it), and then Metal gets "use of undeclared identifier" for
+               a temporary first written in one block and read in another. Declaring every bool costs one local and
+               closes the class. */
+            if (alu->def.bit_size == 1)
+               force_predeclare[alu->def.index] = true;
+         }
+      }
    }
    nir_foreach_block(block, impl) {
       nir_foreach_instr(instr, block) {
@@ -2687,10 +2944,22 @@ predeclare_ssa_values(struct nir_to_msl_ctx *ctx, nir_function_impl *impl)
          default:
             continue;
          }
-         if (instr->type == nir_instr_type_alu && ctx->fold && def->index < ctx->fold_count &&
+         static int no_fold = -1;
+         if (no_fold < 0) no_fold = getenv("MESA_KK_NO_FOLD") != NULL;
+         if (!no_fold && instr->type == nir_instr_type_alu && ctx->fold && def->index < ctx->fold_count &&
              def->bit_size != 1 && !alu_fp_math_mode_pragma(ctx, nir_instr_as_alu(instr)) &&
              folds_into_use(ctx, def) && !fold_has_folded_src(ctx, nir_instr_as_alu(instr))) {
             ctx->fold[def->index] = 1;
+            continue;
+         }
+         if (def->index < ctx->inline_decl_count && force_predeclare[def->index]) {
+            const char *t = msl_type_for_def(ctx->types, def);
+            /* A bool the inference map left untyped still needs its declaration: without one the assignment later
+               fails with "use of undeclared identifier" */
+            if (t == NULL && def->bit_size == 1)
+               t = "bool";
+            if (t)
+               P_IND(ctx, "%s t%u = %s(0);\n", t, def->index, t);
             continue;
          }
          if (msl_def_is_texture(ctx, def)) {
@@ -2766,8 +3035,21 @@ nir_to_msl(nir_shader *shader, struct nir_to_msl_options *options)
    if (shader->info.stage == MESA_SHADER_FRAGMENT &&
        shader->info.fs.early_fragment_tests)
       P(&ctx, "[[early_fragment_tests]]\n");
-   P(&ctx, "%s %s %s(\n", get_stage_string(shader->info.stage),
-     output_type(shader), get_entrypoint_name(shader));
+
+   /* The vertex and fragment stages are written bare, but `mesh` and `object` are unknown types without brackets, and
+      a mesh or object function returns void, so the stage word cannot stand in the return type slot. */
+   const bool bracketed_stage = shader->info.stage == MESA_SHADER_MESH ||
+                                shader->info.stage == MESA_SHADER_TASK;
+   if (bracketed_stage)
+      P(&ctx, "[[%s]]\n", get_stage_string(shader->info.stage));
+
+   /* P() carries its own semicolon, so braces are required around it before an else */
+   if (bracketed_stage) {
+      P(&ctx, "void %s(\n", get_entrypoint_name(shader));
+   } else {
+      P(&ctx, "%s %s %s(\n", get_stage_string(shader->info.stage),
+        output_type(shader), get_entrypoint_name(shader));
+   }
    ctx.indentlevel++;
    emit_sysvals(&ctx, shader);
    emit_inputs(&ctx, shader);
@@ -2777,7 +3059,8 @@ nir_to_msl(nir_shader *shader, struct nir_to_msl_options *options)
    ctx.indentlevel++;
 
    /* KK_WORKAROUND_19 */
-   if (!(ctx.disabled_workarounds & BITFIELD64_BIT(19))) {
+   if (!(ctx.disabled_workarounds & BITFIELD64_BIT(19)) &&
+       shader->info.stage != MESA_SHADER_MESH) {
       P_IND(&ctx, "/* KK_WORKAROUND_19 */\n");
       P_IND(&ctx, "if (buf0.contents[0] == 0xFFFFFFFFFFFFFFFFul) {\n"
                   "    kk_wa19_tg[0] = 1u;\n"
@@ -2796,6 +3079,21 @@ nir_to_msl(nir_shader *shader, struct nir_to_msl_options *options)
    emit_output_return(&ctx, shader);
    ctx.indentlevel--;
    P(&ctx, "}\n");
+   /* MESA_KK_PAIR=dir writes this shader's MSL and its IR under the same number, so a scoping error in the text can
+      be read against the IR that produced it without guessing which shader is which. */
+   {
+      const char *dir = getenv("MESA_KK_PAIR");
+      if (dir) {
+         static unsigned seq;
+         char path[1024];
+         FILE *f;
+         snprintf(path, sizeof path, "%s/%03u.msl", dir, seq);
+         if ((f = fopen(path, "w"))) { fputs(ctx.text->buf, f); fclose(f); }
+         snprintf(path, sizeof path, "%s/%03u.nir", dir, seq);
+         if ((f = fopen(path, "w"))) { nir_print_shader(shader, f); fclose(f); }
+         seq++;
+      }
+   }
    char *ret = ctx.text->buf;
    _mesa_hash_table_destroy(ctx.types, NULL);
    ralloc_steal(options->mem_ctx, ctx.text->buf);

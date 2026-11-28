@@ -55,7 +55,11 @@ mtl_start_gpu_capture(mtl_device *mtl_dev_handle, const char *directory)
          captureDesc.outputURL = [NSURL fileURLWithPath: capture_path];
       }
 
+      fprintf(stderr, "kk capture: dir %s, writes a document %d\n", directory ? directory : "(none)",
+              (int)[captureMgr supportsDestination: MTLCaptureDestinationGPUTraceDocument]);
       NSError *err = nil;
+      fprintf(stderr, "kk capture: destination %d, url %s\n", (int)captureDesc.destination,
+              captureDesc.outputURL ? [[captureDesc.outputURL path] UTF8String] : "(none)");
       if (![captureMgr startCaptureWithDescriptor:captureDesc error:&err]) {
          fprintf(stderr, "Failed to automatically start GPU capture session (Error code %li) using startCaptureWithDescriptor: %s\n",
                  (long)err.code, err.localizedDescription.UTF8String);
@@ -220,6 +224,16 @@ mtl_device_timestamp_frequency(mtl_device *dev)
    }
 }
 
+uint32_t
+mtl_max_timestamp_counter_heap_entries(mtl_device *dev)
+{
+   (void)dev;
+   /* An MTL4 timestamp counter heap holds at most 4096 entries: the device
+      answers anything larger with "entryCount must not be more than 4096",
+      and refuses 0. Fixed per device family rather than queryable. */
+   return 4096u;
+}
+
 mtl_counter_heap *
 mtl_new_timestamp_counter_heap(mtl_device *dev, uint32_t count)
 {
@@ -236,8 +250,8 @@ mtl_new_timestamp_counter_heap(mtl_device *dev, uint32_t count)
       [desc release];
 
       if (heap == nil) {
-         fprintf(stderr, "Failed to create timestamp counter heap: %s\n",
-                 error ? error.localizedDescription.UTF8String : "unknown");
+         fprintf(stderr, "Failed to create timestamp counter heap of %u entries: %s\n",
+                 count, error ? error.localizedDescription.UTF8String : "unknown");
          return NULL;
       }
 

@@ -45,6 +45,8 @@ uint64_t mtl_device_get_gpu_timestamp(mtl_device *dev);
 uint64_t mtl_device_timestamp_frequency(mtl_device *dev);
 /* Counter heap holding `count` GPU timestamp entries. Retained; release with
  * mtl_release. */
+uint32_t mtl_max_timestamp_counter_heap_entries(mtl_device *dev);
+
 mtl_counter_heap *mtl_new_timestamp_counter_heap(mtl_device *dev,
                                                  uint32_t count);
 

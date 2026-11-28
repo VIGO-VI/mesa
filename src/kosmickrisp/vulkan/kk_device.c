@@ -424,11 +424,20 @@ kk_GetDeviceProcAddr(VkDevice _device, const char *pName)
    return kk_device_get_proc_addr(device, pName);
 }
 
+static unsigned g_residency_entries; /* the __atomic builtins order it without _Atomic, which this build rejects */
+
+unsigned
+kk_device_residency_entries(void)
+{
+   return __atomic_load_n(&g_residency_entries, __ATOMIC_RELAXED);
+}
+
 void
 kk_device_add_heap_to_residency_set(struct kk_device *dev, mtl_heap *heap)
 {
    simple_mtx_lock(&dev->residency_set.mutex);
    mtl_residency_set_add_allocation(dev->residency_set.handle, heap);
+   __atomic_add_fetch(&g_residency_entries, 1, __ATOMIC_RELAXED);
    simple_mtx_unlock(&dev->residency_set.mutex);
 }
 
@@ -437,6 +446,7 @@ kk_device_remove_heap_from_residency_set(struct kk_device *dev, mtl_heap *heap)
 {
    simple_mtx_lock(&dev->residency_set.mutex);
    mtl_residency_set_remove_allocation(dev->residency_set.handle, heap);
+   __atomic_sub_fetch(&g_residency_entries, 1, __ATOMIC_RELAXED);
    simple_mtx_unlock(&dev->residency_set.mutex);
 }
 
@@ -445,6 +455,7 @@ kk_device_add_buffer_to_residency_set(struct kk_device *dev, mtl_buffer *buffer)
 {
    simple_mtx_lock(&dev->residency_set.mutex);
    mtl_residency_set_add_allocation(dev->residency_set.handle, buffer);
+   __atomic_add_fetch(&g_residency_entries, 1, __ATOMIC_RELAXED);
    simple_mtx_unlock(&dev->residency_set.mutex);
 }
 
@@ -454,6 +465,7 @@ kk_device_remove_buffer_from_residency_set(struct kk_device *dev,
 {
    simple_mtx_lock(&dev->residency_set.mutex);
    mtl_residency_set_remove_allocation(dev->residency_set.handle, buffer);
+   __atomic_sub_fetch(&g_residency_entries, 1, __ATOMIC_RELAXED);
    simple_mtx_unlock(&dev->residency_set.mutex);
 }
 

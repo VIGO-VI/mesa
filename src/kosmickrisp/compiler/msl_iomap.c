@@ -381,6 +381,24 @@ msl_nir_gather_io_info(nir_builder *b, nir_intrinsic_instr *intrin, void *data)
              "Cannot have more than a vec4");
       break;
    }
+   case nir_intrinsic_store_per_vertex_output:
+   case nir_intrinsic_store_per_primitive_output: {
+      /* The index of a mesh store is dynamic, so the location is the varying slot itself. Without this case the
+         output structs have no members while the stores still name them. */
+      unsigned component = nir_intrinsic_component(intrin);
+      unsigned write_mask = nir_intrinsic_write_mask(intrin);
+      struct nir_io_semantics io = nir_intrinsic_io_semantics(intrin);
+      unsigned num_components = component + 1u;
+      for (unsigned i = 0u; i < intrin->num_components; ++i)
+         if ((write_mask >> i) & 1u)
+            num_components = MAX2(num_components, component + i + 1u);
+
+      ctx->output[io.location].type = nir_intrinsic_src_type(intrin);
+      ctx->output[io.location].num_components =
+         MAX3(ctx->output[io.location].num_components, num_components,
+              intrin->num_components);
+      break;
+   }
    case nir_intrinsic_store_output: {
       unsigned component = nir_intrinsic_component(intrin);
       unsigned write_mask = nir_intrinsic_write_mask(intrin);
@@ -426,6 +444,106 @@ msl_gather_io_info(struct nir_to_msl_ctx *ctx,
                               nir_metadata_all, &gather_ctx);
 }
 
+static const char *
+mesh_topology_name(enum mesa_prim prim)
+{
+   switch (prim) {
+   case MESA_PRIM_POINTS:
+      return "topology::point";
+   case MESA_PRIM_LINES:
+      return "topology::line";
+   default:
+      return "topology::triangle";
+   }
+}
+
+/* Vulkan defines the task payload as raw bytes, so a byte array keeps that contract without rebuilding a typed struct
+   from the access pattern. The object_data address space is what makes the same struct writable by the object function
+   and readable by the mesh function. */
+static void
+mesh_payload_block(nir_shader *shader, struct nir_to_msl_ctx *ctx)
+{
+   P(ctx, "struct %s {\n", KK_PAYLOAD_TYPE);
+   ctx->indentlevel++;
+   P_IND(ctx, "uchar data[%u];\n", shader->info.task_payload_size);
+   ctx->indentlevel--;
+   P(ctx, "};\n");
+}
+
+/* Whether the mesh program has any per-primitive varying at all: a slot counts only if it is per-primitive, carries
+   components, is not the position, and has a name. The struct, the threadgroup array and the epilogue must agree, or the
+   emitted MSL names a type that was never declared. */
+bool
+msl_mesh_has_primitive_outputs(struct nir_to_msl_ctx *ctx, nir_shader *shader)
+{
+   for (unsigned location = 0; location < NUM_TOTAL_VARYING_SLOTS; location++) {
+      if (location == VARYING_SLOT_POS || ctx->outputs_info[location].num_components == 0 ||
+          VARYING_SLOT_INFO[location].name == NULL ||
+          !((shader->info.per_primitive_outputs >> location) & 1u))
+         continue;
+      return true;
+   }
+   return false;
+}
+
+/* Per-vertex outputs go to set_vertex, per-primitive outputs to set_primitive, so they are two structs. Position is
+   always present, because Metal requires it in the vertex struct of a mesh. */
+static void
+mesh_output_block(nir_shader *shader, struct nir_to_msl_ctx *ctx)
+{
+   P(ctx, "struct %s {\n", KK_MESH_VERTEX_OUTPUT_TYPE);
+   ctx->indentlevel++;
+   P_IND(ctx, "float4 position [[position]];\n");
+   for (unsigned location = 0; location < NUM_TOTAL_VARYING_SLOTS; location++) {
+      struct io_slot_info info = ctx->outputs_info[location];
+      if (location == VARYING_SLOT_POS || info.num_components == 0 ||
+          VARYING_SLOT_INFO[location].name == NULL)
+         continue;
+      if ((shader->info.per_primitive_outputs >> location) & 1u)
+         continue;
+      P_IND(ctx, "%s%s ", alu_type_to_string(info.type),
+            vector_suffixes[info.num_components]);
+      varying_slot_name(ctx, location, 0);
+      P(ctx, " ");
+      varying_slot_semantic(ctx, location, 0);
+      P(ctx, ";\n");
+   }
+   ctx->indentlevel--;
+   P(ctx, "};\n");
+
+   /* A struct with no members is not a type Metal takes, and the per-primitive bitset can name only slots that carry
+      no name or no components, which leaves the struct empty. Count the members first, and use void when there are none */
+   const bool per_primitive = msl_mesh_has_primitive_outputs(ctx, shader);
+   if (per_primitive) {
+      P(ctx, "struct %s {\n", KK_MESH_PRIMITIVE_OUTPUT_TYPE);
+      ctx->indentlevel++;
+      for (unsigned location = 0; location < NUM_TOTAL_VARYING_SLOTS; location++) {
+         struct io_slot_info info = ctx->outputs_info[location];
+         /* position is a vertex output: Metal refuses it as a member of a mesh primitive type, and a slot that is not
+            per-primitive belongs in the vertex struct alone (the same attribute name in both is refused) */
+         if (location == VARYING_SLOT_POS || info.num_components == 0 ||
+             VARYING_SLOT_INFO[location].name == NULL ||
+             !((shader->info.per_primitive_outputs >> location) & 1u))
+            continue;
+         P_IND(ctx, "%s%s ", alu_type_to_string(info.type),
+               vector_suffixes[info.num_components]);
+         varying_slot_name(ctx, location, 0);
+         P(ctx, " ");
+         varying_slot_semantic(ctx, location, 0);
+         P(ctx, ";\n");
+      }
+      ctx->indentlevel--;
+      P(ctx, "};\n");
+   }
+
+   uint16_t nv = MAX2(shader->info.mesh.max_vertices_out, 1);
+   uint16_t np = MAX2(shader->info.mesh.max_primitives_out, 1);
+   P(ctx, "using %s = metal::mesh<%s, %s, %u, %u, %s>;\n", KK_MESH_OUTPUT_TYPE,
+     KK_MESH_VERTEX_OUTPUT_TYPE,
+     per_primitive ? KK_MESH_PRIMITIVE_OUTPUT_TYPE : "void", (unsigned)nv,
+     (unsigned)np, mesh_topology_name(shader->info.mesh.primitive_type));
+}
+
 /* Generate all the struct definitions needed for shader I/O */
 void
 msl_emit_io_blocks(struct nir_to_msl_ctx *ctx, nir_shader *shader)
@@ -437,6 +555,15 @@ msl_emit_io_blocks(struct nir_to_msl_ctx *ctx, nir_shader *shader)
    case MESA_SHADER_FRAGMENT:
       fs_input_block(shader, ctx);
       fs_output_block(shader, ctx);
+      break;
+   case MESA_SHADER_MESH:
+      if (shader->info.task_payload_size)
+         mesh_payload_block(shader, ctx);
+      mesh_output_block(shader, ctx);
+      break;
+   case MESA_SHADER_TASK:
+      if (shader->info.task_payload_size)
+         mesh_payload_block(shader, ctx);
       break;
    case MESA_SHADER_COMPUTE:
    case MESA_SHADER_TESS_CTRL:
@@ -478,6 +605,16 @@ msl_emit_output_var(struct nir_to_msl_ctx *ctx, nir_shader *shader)
                FS_OUTPUT_NAME[location]);
       }
       break;
+   case MESA_SHADER_MESH:
+      /* One invocation may build any vertex or primitive of the mesh, so the values it stores go to threadgroup
+         memory, and the epilogue hands them to set_vertex and set_primitive after a barrier */
+      P_IND(ctx, "threadgroup %s kk_mesh_vert[%u];\n", KK_MESH_VERTEX_OUTPUT_TYPE,
+            MAX2(shader->info.mesh.max_vertices_out, 1));
+      if (msl_mesh_has_primitive_outputs(ctx, shader))
+         P_IND(ctx, "threadgroup %s kk_mesh_prim[%u];\n",
+               KK_MESH_PRIMITIVE_OUTPUT_TYPE,
+               MAX2(shader->info.mesh.max_primitives_out, 1));
+      break;
    default:
       break;
    }
@@ -502,6 +639,15 @@ msl_output_name(struct nir_to_msl_ctx *ctx, unsigned location,
    default:
       UNREACHABLE("Invalid shader stage");
    }
+}
+
+/* The member of a mesh output value that a store writes. A mesh shader has no `out.` prefix, because the value it
+   writes lives in the threadgroup array that the epilogue passes to set_vertex */
+void
+msl_output_member_name(struct nir_to_msl_ctx *ctx, unsigned location,
+                       unsigned component)
+{
+   varying_slot_name(ctx, location, component);
 }
 
 void

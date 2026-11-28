@@ -66,6 +66,10 @@ struct kk_shader_info {
 
          uint32_t tess_local_thread_size;
 
+         /* A mesh pipeline's geometry stage is the mesh shader, and an optional object (task) shader precedes it */
+         uint32_t mesh_local_thread_size;
+         uint32_t object_local_thread_size;
+
          /* Data needed to start render pass and bind pipeline. */
          uint32_t attribs_read;
          uint32_t sample_count;
@@ -198,3 +202,4 @@ void kk_cmd_bind_compute_shader(struct kk_cmd_buffer *cmd,
                                 struct kk_shader *shader);
 
 #endif /* KK_SHADER_H */
+uint32_t msl_text_hash(const char *s);

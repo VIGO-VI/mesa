@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: MIT
  */
 
+#include <stdio.h>
 #include "mtl_heap.h"
 
 /* TODO_KOSMICKRISP Remove */
@@ -65,7 +66,25 @@ mtl_new_buffer_with_length(mtl_heap *heap, uint64_t size_B, uint64_t offset_B)
 {
    @autoreleasepool {
       id<MTLHeap> hp = (id<MTLHeap>)heap;
-      return (mtl_buffer *)[hp newBufferWithLength:size_B options:KK_MTL_RESOURCE_OPTIONS offset:offset_B];
+      /* Diagnostic: Metal's GPU validation cannot handle a buffer that came from an MTL4 heap (it sends
+         MTLGPUDebugBuffer a selector it lacks), so with this set each buffer is its own device allocation. */
+      if (getenv("MESA_KK_NO_HEAP_BUFFERS"))
+         /* the offset must stay addressable: pooled allocations index into one buffer, so give each its own
+            allocation large enough to hold offset + size */
+         return (mtl_buffer *)[hp.device newBufferWithLength:offset_B + size_B options:KK_MTL_RESOURCE_OPTIONS];
+      /* A heap that cannot hold the resource returns nil, and a driver that carries on with a nil handle loses the
+         device. Say so, then take the allocation from the device itself: it must cover offset + size, because pooled
+         allocations index into one buffer. */
+      id<MTLBuffer> made = [hp newBufferWithLength:size_B options:KK_MTL_RESOURCE_OPTIONS offset:offset_B];
+      if (made == nil) {
+         fprintf(stderr,
+                 "kk: a heap of %llu bytes could not hold a %llu-byte buffer at offset %llu: allocating it from the "
+                 "device\n",
+                 (unsigned long long)hp.size, (unsigned long long)size_B, (unsigned long long)offset_B);
+         made = [hp.device newBufferWithLength:offset_B + size_B options:KK_MTL_RESOURCE_OPTIONS];
+         if (made == nil) fprintf(stderr, "kk: the device would not allocate the buffer either\n");
+      }
+      return (mtl_buffer *)made;
    }
 }
 
@@ -78,7 +97,20 @@ mtl_new_texture_with_descriptor(mtl_heap *heap,
       id<MTLHeap> hp = (id<MTLHeap>)heap;
       MTLTextureDescriptor *descriptor = [mtl_new_texture_descriptor(layout) autorelease];
       descriptor.resourceOptions = hp.resourceOptions;
-      return [hp newTextureWithDescriptor:descriptor offset:offset];
+      /* Diagnostic: no resource from a heap at all, so Metal's debug heap accounting has nothing to walk. */
+      if (getenv("MESA_KK_NO_HEAP_BUFFERS") && [hp isKindOfClass:NSClassFromString(@"MTLHeap")])
+         return (mtl_texture *)[hp.device newTextureWithDescriptor:descriptor];
+      id<MTLTexture> made = [hp newTextureWithDescriptor:descriptor offset:offset];
+      if (made == nil) {
+         fprintf(stderr,
+                 "kk: a heap of %llu bytes could not hold a %llux%llu texture at offset %llu: allocating it from the "
+                 "device\n",
+                 (unsigned long long)hp.size, (unsigned long long)descriptor.width,
+                 (unsigned long long)descriptor.height, (unsigned long long)offset);
+         made = [hp.device newTextureWithDescriptor:descriptor];
+         if (made == nil) fprintf(stderr, "kk: the device would not allocate the texture either\n");
+      }
+      return (mtl_texture *)made;
    }
 }
 

@@ -76,6 +76,14 @@ pack_sampler_info(const struct kk_physical_device *pdev,
          : 1u;
    float lod_bias =
       pdev->info.gpu_apple_family >= 10 ? sampler_info->mipLodBias : 0.0f;
+   {   /* sny log: the family the fork detects, and any LOD bias the game asks for that is then dropped */
+      static int n;
+      if (n < 12 && sampler_info->mipLodBias != 0.0f) {
+         n++;
+         fprintf(stderr, "kk: family %u, the game asks a LOD bias of %f, this sampler gets %f\n",
+                 pdev->info.gpu_apple_family, (double)sampler_info->mipLodBias, (double)lod_bias);
+      }
+   }
 
    enum mtl_sampler_reduction_mode reduction_mode =
       MTL_SAMPLER_REDUCTION_MODE_WEIGHTED_AVERAGE;

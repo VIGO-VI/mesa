@@ -5,6 +5,7 @@
  * SPDX-License-Identifier: MIT
  */
 
+#include "util/os_time.h"
 #include "kk_queue.h"
 #include "kk_buffer.h"
 #include "kk_cmd_buffer.h"
@@ -17,6 +18,7 @@
 #include "kosmickrisp/bridge/vk_to_mtl_map.h"
 
 #include "vk_cmd_queue.h"
+extern uint32_t kk_counts_enc, kk_counts_bar;
 
 struct kk_commit_data {
    struct kk_queue *queue;
@@ -40,10 +42,78 @@ kk_queue_release_cmd_buffer_locked(struct kk_queue *queue,
    util_dynarray_append(&queue->free_cmd_buffers, &cmd->vk);
 }
 
+/* The GPU's own time for each submission, from the Metal 4 commit feedback. A device lost to
+   MTL4CommandQueueErrorTimeout has one submission whose time overran the budget Metal allows, and this ring names it. */
+#define KK_GPU_TIME_RING 64
+static struct {
+   uint64_t n;
+   double start, end;
+} g_gpu_time[KK_GPU_TIME_RING];
+static uint64_t g_gpu_commits;
+/* the shape of each commit, kept so a long one can be described without printing every commit */
+static struct { uint32_t enc, bar; } g_commit_shape[KK_GPU_TIME_RING];
+static uint64_t g_commit_n;
+
+static void
+record_gpu_time(const struct mtl_feedback_data *data)
+{
+   if (data->gpu_end <= data->gpu_start || data->gpu_start <= 0.0)
+      return;
+   uint64_t n = ++g_gpu_commits;
+   g_gpu_time[n % KK_GPU_TIME_RING].n = n;
+   g_gpu_time[n % KK_GPU_TIME_RING].start = data->gpu_start;
+   g_gpu_time[n % KK_GPU_TIME_RING].end = data->gpu_end;
+   double ms = (data->gpu_end - data->gpu_start) * 1000.0;
+   if (ms >= 100.0) {   /* the shape, when the commit is slow enough to matter */
+      fprintf(stderr, "kk: submission %llu took %.1f ms, %u encoders, %u barriers\n", (unsigned long long)n, ms,
+              g_commit_shape[n % KK_GPU_TIME_RING].enc, g_commit_shape[n % KK_GPU_TIME_RING].bar);
+   }
+   if (0)
+      fprintf(stderr, "kk: submission %llu took %.1f ms on the GPU (%.3f to %.3f s)\n", (unsigned long long)n, ms,
+              data->gpu_start, data->gpu_end);
+}
+
+static void
+report_gpu_times(void)
+{
+   uint64_t back = g_gpu_commits < KK_GPU_TIME_RING ? g_gpu_commits : KK_GPU_TIME_RING;
+   uint64_t longest = 0;
+   double longest_ms = 0.0;
+   for (uint64_t i = back; i > 0; i--) {
+      uint64_t n = g_gpu_commits - i + 1;
+      double ms = (g_gpu_time[n % KK_GPU_TIME_RING].end - g_gpu_time[n % KK_GPU_TIME_RING].start) * 1000.0;
+      if (ms > longest_ms) {
+         longest_ms = ms;
+         longest = n;
+      }
+   }
+   fprintf(stderr, "kk: %llu submissions timed, the longest is %llu at %.1f ms\n",
+           (unsigned long long)g_gpu_commits, (unsigned long long)longest, longest_ms);
+   for (uint64_t i = back; i > 0; i--) {
+      uint64_t n = g_gpu_commits - i + 1;
+      double ms = (g_gpu_time[n % KK_GPU_TIME_RING].end - g_gpu_time[n % KK_GPU_TIME_RING].start) * 1000.0;
+      fprintf(stderr, "kk:   submission %llu: %.1f ms\n", (unsigned long long)n, ms);
+   }
+}
+
 static void
 check_device_lost(struct kk_device *dev, struct mtl_feedback_data *data)
 {
+   record_gpu_time(data);
    if (data->error != MTL_COMMAND_QUEUE_ERROR_NONE) {
+      /* MESA_KK_TIMEOUT_NOT_LOST=1: a submission that overran Metal's budget is reported as a timeout and the device stays
+         usable, which is what MoltenVK does with MTLCommandBufferErrorTimeout. A lost device is not the same event. */
+      static int keep = -1;
+      if (keep < 0) keep = getenv("MESA_KK_TIMEOUT_NOT_LOST") ? 1 : 0;
+      if (keep && data->error == MTL_COMMAND_QUEUE_ERROR_TIMEOUT) {
+         fprintf(stderr, "kk: a submission overran Metal's budget; keeping the device\n");
+         return;
+      }
+      report_gpu_times();
+      mtl_stop_gpu_capture(); /* a lost device never reaches a scheduled stop: finalise here or not at all */
+      /* Metal's own verdict, which Vulkan validation cannot report: the code and its message name the fault */
+      fprintf(stderr, "kk: command queue error %d: %s\n", (int)data->error,
+              data->error_message ? data->error_message : "(no message)");
       vk_device_set_lost(
          &dev->vk, "Command queue error: %s, with message \"%s\"",
          mtl_command_queue_error_to_string(data->error), data->error_message);
@@ -98,6 +168,9 @@ kk_queue_commit(struct kk_queue *queue, struct kk_cmd_buffer *cmd,
    mtl_commit_options *options = mtl_new_commit_options();
    mtl_commit_options_add_feedback_handler(options, callback, user_data);
 
+   g_commit_shape[++g_commit_n % KK_GPU_TIME_RING].enc = kk_counts_enc;
+   g_commit_shape[g_commit_n % KK_GPU_TIME_RING].bar = kk_counts_bar;
+   kk_counts_enc = kk_counts_bar = 0;
    mtl_command_queue_commit(queue->mtl_handle, &cmd->metal.cmd_buf, 1u,
                             options);
    mtl_release(options);
@@ -178,6 +251,65 @@ kk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
    struct kk_queue *queue = container_of(vk_queue, struct kk_queue, vk);
    struct kk_device *dev = kk_queue_device(queue);
 
+   {
+      /* What the residency set holds as the run goes on: a set that grows with the frames turns each submit's residency
+         update into work that scales, which a GPU watchdog can see as a stall */
+      static unsigned long submits, told;
+      submits++;
+      if (submits % 200u == 1u && told++ < 200)
+         fprintf(stderr, "kk: submission %lu, %u allocations in the residency set\n", submits,
+                 kk_device_residency_entries());
+   }
+
+   /* MESA_KK_GPU_CAPTURE_FRAMES=N stops a capture that someone else started (MESA_KK_GPU_CAPTURE with
+      IMMEDIATELY) after N submissions. Without a stop Capture never finalises the document, and Xcode cannot open a
+      bundle that lacks its capture, index and metadata. */
+   {
+      static int counted, stopped;
+      const char *frames_env = getenv("MESA_KK_GPU_CAPTURE_FRAMES");
+      if (frames_env && !stopped) {
+         int want = atoi(frames_env);
+         if (++counted > want) {
+            stopped = 1;
+            fprintf(stderr, "kk: capture stopped after %d submissions, finalising the document\n", counted - 1);
+            mtl_stop_gpu_capture();
+         }
+      }
+   }
+   /* MESA_KK_GPU_CAPTURE_AFTER=seconds[,frames[,seconds_max]] starts the GPU capture once the process has run that long
+      and stops it after that many submissions, so a capture holds the game's scene instead of its opening. Needs
+      MTL_CAPTURE_ENABLED=1 and MESA_KK_GPU_CAPTURE_DIRECTORY.
+
+      The third field is the stop by time, and it is what makes a capture usable for a hang: a submission that never
+      completes raises no submission count, so a frame-count stop never fires and Metal writes no document. A capture over
+      a stall with a time stop still finalises, because the CPU keeps running while the GPU is stuck. */
+   {
+      static double t0;
+      static int started, on, subs;
+      static double t_start;
+      const char *after = getenv("MESA_KK_GPU_CAPTURE_AFTER");
+      if (after) {
+         double now = (double)os_time_get_nano() / 1e9;
+         if (t0 == 0) t0 = now;
+         const char *comma = strchr(after, ',');
+         int frames = comma ? atoi(comma + 1) : 2;
+         double max_s = 0.0;
+         const char *comma2 = comma ? strchr(comma + 1, ',') : NULL;
+         if (comma2) max_s = atof(comma2 + 1);
+         if (!started && now - t0 >= atof(after)) {
+            started = on = 1;
+            subs = 0;
+            t_start = now;
+            fprintf(stderr, "kk: capture begins at %.1f s\n", now - t0);
+            mtl_start_gpu_capture(dev->mtl_handle, getenv("MESA_KK_GPU_CAPTURE_DIRECTORY"));
+         } else if (on && ((frames > 0 && ++subs > frames) || (max_s > 0.0 && now - t_start > max_s))) {
+            on = 0;
+            fprintf(stderr, "kk: capture ends at %.1f s after %d submissions\n", now - t0, subs);
+            mtl_stop_gpu_capture();
+         }
+      }
+   }
+
    if (vk_queue_is_lost(&queue->vk))
       return VK_ERROR_DEVICE_LOST;
 
@@ -186,6 +318,9 @@ kk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
         wait != end; ++wait) {
       struct kk_sync_timeline *sync =
          container_of(wait->sync, struct kk_sync_timeline, base);
+      if (getenv("MESA_KK_LOG_SYNC"))
+         fprintf(stderr, "kk wait: event %p value %llu\n", (void *)sync->mtl_handle,
+                 (unsigned long long)wait->wait_value);
       mtl_wait_for_event(queue->mtl_handle, sync->mtl_handle, wait->wait_value);
    }
 

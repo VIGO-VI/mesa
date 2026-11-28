@@ -10,6 +10,7 @@
 #include <Metal/MTL4ComputePipeline.h>
 #include <Metal/MTL4LibraryDescriptor.h>
 #include <Metal/MTL4LibraryFunctionDescriptor.h>
+#include <Metal/MTL4MeshRenderPipeline.h>
 #include <Metal/MTL4RenderPipeline.h>
 #include <Metal/MTLDevice.h>
 
@@ -42,12 +43,22 @@ mtl_new_library(mtl_compiler *compiler, const char *src,
 {
    @autoreleasepool {
       id<MTL4Compiler> comp = (id<MTL4Compiler>)compiler;
+      /* A shader the emitter could not write has no source. Building an NSString from NULL is a crash, and a shader
+         Metal refuses must be a Vulkan error the caller can report */
+      if (src == NULL || src[0] == '\0') {
+         fprintf(stderr, "mtl: no MSL source to compile\n");
+         return NULL;
+      }
       NSString *ns_src = [NSString stringWithCString:src encoding:NSASCIIStringEncoding];
 
       MTLCompileOptions *opts = [[MTLCompileOptions new] autorelease];
       opts.languageVersion = (MTLLanguageVersion)msl_version;
       opts.mathMode = (MTLMathMode)math_mode;
       opts.mathFloatingPointFunctions = (MTLMathFloatingPointFunctions)math_fp_fns;
+      /* Favour compile time and size: our compute kernels run to 110 KB of SPIR-V, and the default optimisation level
+         makes MTLCompilerService give up with XPC_ERROR_CONNECTION_INTERRUPTED on the largest of them. */
+      if ([opts respondsToSelector:@selector(setOptimizationLevel:)])
+         opts.optimizationLevel = MTLLibraryOptimizationLevelSize;
 
       MTL4LibraryDescriptor *desc = [[MTL4LibraryDescriptor new] autorelease];
       desc.source = ns_src;
@@ -190,6 +201,42 @@ mtl_new_render_pipeline(mtl_compiler *compiler, mtl_render_pass_descriptor *desc
    @autoreleasepool {
       id<MTL4Compiler> comp = (id<MTL4Compiler>)compiler;
       MTL4RenderPipelineDescriptor *desc = (MTL4RenderPipelineDescriptor *)descriptor;
+
+      NSError *error = nil;
+      id<MTLRenderPipelineState> pipeline = [comp newRenderPipelineStateWithDescriptor:desc compilerTaskOptions:nil
+                                                                                 error:&error];
+
+      if (pipeline == nil) {
+         fprintf(stderr, "Failed to create MTLRenderPipelineState: %s\n", [error.localizedDescription UTF8String]);
+      }
+
+      return pipeline;
+   }
+}
+
+/* Mesh render pipeline */
+mtl_render_pipeline_state *
+mtl_new_mesh_pipeline_state(mtl_compiler *compiler,
+                            mtl_function_descriptor *mesh,
+                            mtl_function_descriptor *object,
+                            mtl_function_descriptor *fragment,
+                            uint32_t object_threads,
+                            uint32_t mesh_threads,
+                            uint32_t color_attachment_count,
+                            const enum mtl_pixel_format *color_formats)
+{
+   @autoreleasepool {
+      id<MTL4Compiler> comp = (id<MTL4Compiler>)compiler;
+
+      MTL4MeshRenderPipelineDescriptor *desc = [[MTL4MeshRenderPipelineDescriptor new] autorelease];
+      desc.meshFunctionDescriptor = (MTL4FunctionDescriptor *)mesh;
+      desc.objectFunctionDescriptor = (MTL4FunctionDescriptor *)object;
+      desc.fragmentFunctionDescriptor = (MTL4FunctionDescriptor *)fragment;
+      desc.maxTotalThreadsPerObjectThreadgroup = object_threads;
+      desc.maxTotalThreadsPerMeshThreadgroup = mesh_threads;
+
+      for (uint32_t i = 0; i < color_attachment_count; i++)
+         desc.colorAttachments[i].pixelFormat = (MTLPixelFormat)color_formats[i];
 
       NSError *error = nil;
       id<MTLRenderPipelineState> pipeline = [comp newRenderPipelineStateWithDescriptor:desc compilerTaskOptions:nil

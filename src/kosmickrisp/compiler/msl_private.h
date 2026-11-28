@@ -44,6 +44,12 @@ struct nir_to_msl_ctx {
       _mesa_string_buffer_printf((ctx)->text, __VA_ARGS__);                    \
    } while (0);
 
+/* The mesh stage's IO block names, used by the struct emitter and by the function signature */
+#define KK_MESH_VERTEX_OUTPUT_TYPE "KKMeshVertexOut"
+#define KK_MESH_PRIMITIVE_OUTPUT_TYPE "KKMeshPrimOut"
+#define KK_MESH_OUTPUT_TYPE "KKMeshOut"
+#define KK_PAYLOAD_TYPE "KKPayload"
+
 #define P(ctx, ...) _mesa_string_buffer_printf((ctx)->text, __VA_ARGS__);
 
 #define P_INDENT(ctx)                                                          \
@@ -78,6 +84,8 @@ void msl_gather_io_info(struct nir_to_msl_ctx *ctx,
 void msl_input_name(struct nir_to_msl_ctx *ctx, unsigned location,
                     unsigned component);
 
+void msl_output_member_name(struct nir_to_msl_ctx *ctx, unsigned location,
+                          unsigned component);
 void msl_output_name(struct nir_to_msl_ctx *ctx, unsigned location,
                      unsigned component, bool from_input);
 
@@ -94,3 +102,4 @@ bool msl_def_is_texture(struct nir_to_msl_ctx *ctx, nir_def *def);
 void msl_nir_lower_subgroups(nir_shader *nir);
 
 bool msl_nir_lower_algebraic_late(nir_shader *shader);
+bool msl_mesh_has_primitive_outputs(struct nir_to_msl_ctx *ctx, nir_shader *shader);

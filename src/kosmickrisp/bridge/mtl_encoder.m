@@ -12,6 +12,13 @@
 #include <Metal/MTL4RenderCommandEncoder.h>
 #include <Metal/MTLRenderPass.h>
 
+static MTL4VisibilityOptions kk_alias_vis(void)
+{
+   static int off = -1;
+   if (off < 0) off = getenv("MESA_KK_NO_ALIAS_VIS") ? 1 : 0;
+   return off ? 0 : MTL4VisibilityOptionResourceAlias;
+}
+
 /* Common encoder utils */
 void
 mtl_end_encoding(void *encoder)
@@ -31,9 +38,10 @@ mtl_barrier_after_stages(void *encoder, enum mtl_stages after_stages,
       /* TODO_KOSMICKRISP Expose visibility option since resource alias should only be required
        * if occlusion queries are used */
       [enc barrierAfterStages:(MTLStages)after_stages beforeQueueStages:(MTLStages)before_queue_stages
-           visibilityOptions:MTL4VisibilityOptionResourceAlias];
+           visibilityOptions:kk_alias_vis()];
    }
 }
+
 
 void
 mtl_barrier_after_encoder_stages(void *encoder, enum mtl_stages after_stages,
@@ -294,6 +302,7 @@ mtl_new_render_command_encoder_with_descriptor(
    @autoreleasepool {
       id<MTL4CommandBuffer> cmd = (id<MTL4CommandBuffer>)command_buffer;
       MTL4RenderPassDescriptor *desc = (MTL4RenderPassDescriptor *)descriptor;
+      if (getenv("MESA_KK_ENCODER_COUNT")) { static unsigned long ec; fprintf(stderr, "kkenc-count %lu\n", ++ec); }
       return [[cmd renderCommandEncoderWithDescriptor:desc] retain];
    }
 }
@@ -462,8 +471,16 @@ mtl_draw_indexed_primitives(mtl_render_encoder *encoder,
 {
    @autoreleasepool {
       id<MTL4RenderCommandEncoder> enc = (id<MTL4RenderCommandEncoder>)encoder;
-      MTLIndexType ndx_type = (MTLIndexType)index_type;
+      /* Metal has UInt16 (0) and UInt32 (1) only, which are the caller's VkIndexType values for UINT16 and UINT32 */
+      MTLIndexType ndx_type = index_type == 1 ? MTLIndexTypeUInt32 : MTLIndexTypeUInt16;
       MTLPrimitiveType primitive = (MTLPrimitiveType)primitve_type;
+      {
+         static unsigned long traced;
+         if (traced++ < 200)
+            fprintf(stderr, "mtl: indexed draw count %u type %d addr %#llx len %llu\n",
+                    index_count, (int)index_type, (unsigned long long)index_addr,
+                    (unsigned long long)index_buffer_length);
+      }
       [enc drawIndexedPrimitives:primitive
                       indexCount:index_count
                        indexType:ndx_type
@@ -497,13 +514,77 @@ mtl_draw_indexed_primitives_indirect(mtl_render_encoder *encoder,
    @autoreleasepool {
       id<MTL4RenderCommandEncoder> enc = (id<MTL4RenderCommandEncoder>)encoder;
       MTLPrimitiveType type = (MTLPrimitiveType)primitve_type;
-      MTLIndexType ndx_type = (MTLIndexType)index_type;
+      /* Metal has UInt16 (0) and UInt32 (1) only, which are the caller's VkIndexType values for UINT16 and UINT32 */
+      MTLIndexType ndx_type = index_type == 1 ? MTLIndexTypeUInt32 : MTLIndexTypeUInt16;
       [enc drawIndexedPrimitives:type
                        indexType:ndx_type
                      indexBuffer:index_addr
                indexBufferLength:index_buffer_length
                   indirectBuffer:addr];
    }
+}
+
+/* Experimental (VK_EXT_mesh_shader). Metal needs macOS 26 SDK headers for the
+ * mesh draw selectors. On an older SDK the draw is dropped, and the first drop
+ * is logged. */
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
+static void
+mtl_mesh_draw_unavailable(void)
+{
+   static bool warned = false;
+   if (!warned) {
+      warned = true;
+      fprintf(stderr, "kk: mesh shader draw dropped, the SDK lacks "
+                      "drawMeshThreadgroups (needs macOS 26)\n");
+   }
+}
+#endif
+
+/* Experimental (VK_EXT_mesh_shader). A mesh-only pipeline passes {0, 0, 0} as
+ * threads_per_object. */
+void
+mtl_draw_mesh_threadgroups(mtl_render_encoder *encoder, uint32_t grid_x,
+                           uint32_t grid_y, uint32_t grid_z,
+                           const uint32_t threads_per_object[3],
+                           const uint32_t threads_per_mesh[3])
+{
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
+   @autoreleasepool {
+      id<MTL4RenderCommandEncoder> enc = (id<MTL4RenderCommandEncoder>)encoder;
+      [enc drawMeshThreadgroups:MTLSizeMake(grid_x, grid_y, grid_z)
+          threadsPerObjectThreadgroup:MTLSizeMake(threads_per_object[0],
+                                                  threads_per_object[1],
+                                                  threads_per_object[2])
+            threadsPerMeshThreadgroup:MTLSizeMake(threads_per_mesh[0],
+                                                  threads_per_mesh[1],
+                                                  threads_per_mesh[2])];
+   }
+#else
+   mtl_mesh_draw_unavailable();
+#endif
+}
+
+/* Experimental (VK_EXT_mesh_shader). The buffer at addr holds three uint32
+ * threadgroup counts, the layout of MTLDispatchThreadgroupsIndirectArguments. */
+void
+mtl_draw_mesh_threadgroups_indirect(mtl_render_encoder *encoder, uint64_t addr,
+                                    const uint32_t threads_per_object[3],
+                                    const uint32_t threads_per_mesh[3])
+{
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
+   @autoreleasepool {
+      id<MTL4RenderCommandEncoder> enc = (id<MTL4RenderCommandEncoder>)encoder;
+      [enc drawMeshThreadgroupsWithIndirectBuffer:addr
+                      threadsPerObjectThreadgroup:MTLSizeMake(threads_per_object[0],
+                                                              threads_per_object[1],
+                                                              threads_per_object[2])
+                        threadsPerMeshThreadgroup:MTLSizeMake(threads_per_mesh[0],
+                                                              threads_per_mesh[1],
+                                                              threads_per_mesh[2])];
+   }
+#else
+   mtl_mesh_draw_unavailable();
+#endif
 }
 
 void

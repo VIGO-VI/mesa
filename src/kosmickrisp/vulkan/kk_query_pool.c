@@ -200,8 +200,15 @@ kk_CreateQueryPool(VkDevice device, const VkQueryPoolCreateInfo *pCreateInfo,
       if (!pdev->settings.gpu_capture_enabled) {
          /* Timestamps are sampled into a Metal counter heap (one entry per query)
           * and resolved into `bo` after the GPU writes them. */
-         pool->ts.heap = mtl_new_timestamp_counter_heap(dev->mtl_handle,
-                                                        pool->vk.query_count);
+         uint32_t cap = mtl_max_timestamp_counter_heap_entries(dev->mtl_handle);
+         uint32_t entries = pool->vk.query_count;
+         if (cap && entries > cap) {
+            mesa_logw("timestamp query pool of %u entries exceeds the counter heap's "
+                      "%u: queries past %u read 0\n", entries, cap, cap);
+            entries = cap;
+         }
+         pool->ts.heap = mtl_new_timestamp_counter_heap(dev->mtl_handle, entries);
+         pool->ts.heap_entries = entries;
          if (pool->ts.heap == NULL) {
             kk_DestroyQueryPool(device, kk_query_pool_to_handle(pool),
                                 pAllocator);
@@ -381,6 +388,10 @@ kk_CmdWriteTimestamp2(VkCommandBuffer commandBuffer,
    uint32_t count = kk_mv_query_count(cmd);
    enum mtl_render_stages mtl_stage =
       kk_pipeline_stages_to_mtl_render_stage(stage);
+
+   /* a pool larger than the heap has no entry for a query past its end */
+   if (query >= pool->ts.heap_entries)
+      return;
 
    uint32_t heap_index = query;
 

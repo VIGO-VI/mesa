@@ -654,6 +654,11 @@ ti_type_to_msl_type(ti_type type, uint8_t bit_width, uint8_t num_components)
 {
    assert(type != TYPE_TEXTURE && "texture MSL type requires context");
 
+   /* A one-bit value is a bool, whatever the inference map decided its type was: a comparison the map guessed as float
+      would otherwise reach the float switch and assert on a length of 1 */
+   if (bit_width == 1)
+      return bool_names[num_components - 1];
+
    switch (type) {
    case TYPE_GENERIC_DATA:
    case TYPE_GENERIC_INT:
@@ -696,6 +701,16 @@ ti_type_to_msl_type(ti_type type, uint8_t bit_width, uint8_t num_components)
          return half_names[num_components - 1];
       case 32:
          return float_names[num_components - 1];
+      case 64: {
+         /* Apple GPUs have no fp64, and Metal refuses double in a graphics or compute function. Emulating the value in
+            32 bits keeps the shader compilable; the alternative was an assertion here and a shader that never builds */
+         static bool said;
+         if (!said) {
+            said = true;
+            fprintf(stderr, "kk: a 64-bit float is emulated as 32-bit (no fp64 on this GPU)\n");
+         }
+         return float_names[num_components - 1];
+      }
       default:
          assert(!"Bad float length");
       }
@@ -864,6 +879,36 @@ msl_infer_types(nir_shader *shader)
    nir_foreach_function_impl(impl, shader) {
       nir_foreach_block(block, impl) {
          nir_foreach_instr(instr, block) {
+            /* A store names the type of the value it writes. Some constants reach the emitter only through such a
+               value, with no ALU instruction to give them a type, so this is the only type they ever get. */
+            if (instr->type == nir_instr_type_intrinsic) {
+               nir_intrinsic_instr *store = nir_instr_as_intrinsic(instr);
+               switch (store->intrinsic) {
+               case nir_intrinsic_store_output:
+               case nir_intrinsic_store_per_vertex_output:
+               case nir_intrinsic_store_per_primitive_output: {
+                  ti_type type = ti_type_from_nir(nir_intrinsic_src_type(store));
+                  set_type(types, &store->src[0], type);
+                  set_type(types, store->src[0].ssa, type);
+
+                  /* A vector construct of constants has no type of its own and vecN propagates none, so its
+                     operands take the type the store names. nir_def_instr is the accessor; a nir_def holds no
+                     parent pointer in this tree. */
+                  nir_instr *def_instr = nir_def_instr(store->src[0].ssa);
+                  if (def_instr && def_instr->type == nir_instr_type_alu) {
+                     nir_alu_instr *alu = nir_instr_as_alu(def_instr);
+                     const nir_op_info *info = &nir_op_infos[alu->op];
+                     for (unsigned i = 0; i < info->num_inputs; i++) {
+                        set_type(types, &alu->src[i].src, type);
+                        set_type(types, alu->src[i].src.ssa, type);
+                     }
+                  }
+                  break;
+               }
+               default:
+                  break;
+               }
+            }
             infer_types_from_instr(types, instr);
          }
       }

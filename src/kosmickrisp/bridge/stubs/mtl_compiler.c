@@ -99,3 +99,17 @@ mtl_new_render_pipeline(mtl_compiler *compiler,
 {
    return NULL;
 }
+
+/* Mesh render pipeline */
+mtl_render_pipeline_state *
+mtl_new_mesh_pipeline_state(mtl_compiler *compiler,
+                            mtl_function_descriptor *mesh,
+                            mtl_function_descriptor *object,
+                            mtl_function_descriptor *fragment,
+                            uint32_t object_threads,
+                            uint32_t mesh_threads,
+                            uint32_t color_attachment_count,
+                            const enum mtl_pixel_format *color_formats)
+{
+   return NULL;
+}

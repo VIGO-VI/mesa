@@ -123,7 +123,9 @@ kk_get_device_extensions(const struct kk_instance *instance,
       .KHR_dynamic_rendering_local_read = true,
       .KHR_global_priority = true,
       .KHR_line_rasterization = true,
-      .KHR_index_type_uint8 = true,
+      /* Metal's MTLIndexType has only UInt16 and UInt32, so an 8-bit index type cannot be handed over. Leave this off:
+         the caller then widens 8-bit indices to 16, which its index conversion already does */
+      .KHR_index_type_uint8 = false,
       .KHR_load_store_op_none = true,
       .KHR_maintenance5 = true,
       .KHR_maintenance6 = true,
@@ -136,7 +138,7 @@ kk_get_device_extensions(const struct kk_instance *instance,
       .EXT_global_priority = true,
       .EXT_global_priority_query = true,
       .EXT_host_image_copy = true,
-      .EXT_index_type_uint8 = true,
+      .EXT_index_type_uint8 = false,
       .EXT_line_rasterization = true,
       .EXT_pipeline_robustness = true,
       .EXT_vertex_attribute_divisor = true,
@@ -190,6 +192,7 @@ kk_get_device_extensions(const struct kk_instance *instance,
       .EXT_load_store_op_none = true,
       .EXT_map_memory_placed = true,
       .EXT_memory_budget = true,
+      .EXT_mesh_shader = KK_EXPERIMENTAL(MESH_SHADER),
       .EXT_multi_draw = true,
       .EXT_mutable_descriptor_type = true,
       .EXT_nested_command_buffer = true,
@@ -342,6 +345,12 @@ kk_get_device_features(
       .synchronization2 = true,
       .texelBufferAlignment = true,
       .textureCompressionASTC_HDR = true,
+
+      /* VK_EXT_mesh_shader (experimental). Only the draw entry points exist.
+       * TODO_KOSMICKRISP: task and mesh pipeline creation is not implemented,
+       * so keep these off until it is. */
+      .meshShader = KK_EXPERIMENTAL(MESH_SHADER),
+      .taskShader = KK_EXPERIMENTAL(MESH_SHADER),
       .vulkanMemoryModel = true,
       .vulkanMemoryModelDeviceScope = true,
 
@@ -761,6 +770,41 @@ kk_get_device_properties(
       /* Vulkan 1.3 properties */
       .minSubgroupSize = 32,
       .maxSubgroupSize = 32,
+
+      /* VK_EXT_mesh_shader (experimental). Every value is conservative and
+       * unmeasured on Apple GPUs. Values that could not be justified from the
+       * Metal feature tables use the Vulkan minimum for the field.
+       * Threadgroup memory is 32 KiB on Apple GPUs, so the payload and shared
+       * limits stay within it. The 32-lane SIMD width sets the preferred
+       * sizes. Measure these before the flag leaves experimental. */
+      .maxTaskWorkGroupTotalCount = 4194303,
+      .maxTaskWorkGroupCount = {65535, 65535, 65535},
+      .maxTaskWorkGroupInvocations = 128,
+      .maxTaskWorkGroupSize = {128, 128, 128},
+      .maxTaskPayloadSize = 16384,
+      .maxTaskSharedMemorySize = 16384,
+      .maxTaskPayloadAndSharedMemorySize = 32768,
+      .maxMeshWorkGroupTotalCount = 4194303,
+      .maxMeshWorkGroupCount = {65535, 65535, 65535},
+      .maxMeshWorkGroupInvocations = 128,
+      .maxMeshWorkGroupSize = {128, 128, 128},
+      .maxMeshSharedMemorySize = 16384,
+      .maxMeshPayloadAndSharedMemorySize = 32768,
+      .maxMeshOutputMemorySize = 32768,
+      .maxMeshPayloadAndOutputMemorySize = 32768,
+      .maxMeshOutputComponents = 128,
+      .maxMeshOutputVertices = 256,
+      .maxMeshOutputPrimitives = 256,
+      .maxMeshOutputLayers = 8,
+      .maxMeshMultiviewViewCount = 0,
+      .meshOutputPerVertexGranularity = 32,
+      .meshOutputPerPrimitiveGranularity = 32,
+      .maxPreferredTaskWorkGroupInvocations = 32,
+      .maxPreferredMeshWorkGroupInvocations = 32,
+      .prefersLocalInvocationVertexOutput = false,
+      .prefersLocalInvocationPrimitiveOutput = false,
+      .prefersCompactVertexOutput = false,
+      .prefersCompactPrimitiveOutput = false,
       .maxComputeWorkgroupSubgroups = pdev->info.max_workgroup_invocations / 32,
       .requiredSubgroupSizeStages = 0,
       .maxInlineUniformBlockSize = KK_MAX_INLINE_UNIFORM_BLOCK_SIZE,
@@ -1150,6 +1194,19 @@ kk_parse_environment_options(struct kk_physical_device *pdev)
    if (pdev->info.gpu_apple_family >= 9) {
       settings->disabled_workarounds |= BITFIELD64_BIT(10);
       settings->disabled_workarounds |= BITFIELD64_BIT(19);
+   }
+
+   /* Force a workaround on that this macOS or this GPU family masks off, to test whether Metal still needs it:
+      MESA_KK_FORCE_WORKAROUNDS=4,5 clears those bits of disabled_workarounds. */
+   const char *force = getenv("MESA_KK_FORCE_WORKAROUNDS");
+   if (force) {
+      for (const char *f = force; *f;) {
+         int index = atoi(f);
+         settings->disabled_workarounds &= ~BITFIELD64_BIT(index);
+         fprintf(stderr, "kk: workaround %d forced on\n", index);
+         f += strcspn(f, ",");
+         if (*f == ',') f++;
+      }
    }
 }
 

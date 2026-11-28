@@ -259,6 +259,21 @@ mtl_draw_indexed_primitives_indirect(mtl_render_encoder *encoder,
 }
 
 void
+mtl_draw_mesh_threadgroups(mtl_render_encoder *encoder, uint32_t grid_x,
+                           uint32_t grid_y, uint32_t grid_z,
+                           const uint32_t threads_per_object[3],
+                           const uint32_t threads_per_mesh[3])
+{
+}
+
+void
+mtl_draw_mesh_threadgroups_indirect(mtl_render_encoder *encoder, uint64_t addr,
+                                    const uint32_t threads_per_object[3],
+                                    const uint32_t threads_per_mesh[3])
+{
+}
+
+void
 mtl_render_write_timestamp(mtl_render_encoder *encoder,
                            enum mtl_render_stages stage, mtl_counter_heap *heap,
                            uint32_t index)
