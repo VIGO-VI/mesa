@@ -757,6 +757,14 @@ kk_lower_nir(struct kk_device *dev, nir_shader *nir, bool emulated_stage,
 
    NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_shared,
             nir_address_format_32bit_offset);
+   /* Payload variables become explicit types before their accesses are lowered to byte offsets */
+   NIR_PASS(_, nir, nir_lower_vars_to_explicit_types, nir_var_mem_task_payload,
+            glsl_get_natural_size_align_bytes);
+
+   /* The task payload is raw bytes in Metal, so a payload variable access becomes a byte offset into the struct */
+   NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_task_payload,
+            nir_address_format_32bit_offset);
+
 
    if (nir->info.zero_initialize_shared_memory && nir->info.shared_size > 0) {
       /* QMD::SHARED_MEMORY_SIZE requires an alignment of 256B so it's safe to
@@ -924,7 +932,9 @@ gather_shader_info(struct kk_shader *shader, nir_shader *nir,
       if (nir->info.fs.depth_layout == FRAG_DEPTH_LAYOUT_NONE)
          nir->info.fs.depth_layout = FRAG_DEPTH_LAYOUT_ANY;
       shader->info.fs.uses_flat_varyings = fs_uses_flat_varying(nir);
-   } else if (nir->info.stage == MESA_SHADER_COMPUTE) {
+   } else if (nir->info.stage == MESA_SHADER_COMPUTE ||
+              nir->info.stage == MESA_SHADER_MESH ||
+              nir->info.stage == MESA_SHADER_TASK) {
       shader->info.cs.local_size.x = nir->info.workgroup_size[0];
       shader->info.cs.local_size.y = nir->info.workgroup_size[1];
       shader->info.cs.local_size.z = nir->info.workgroup_size[2];
@@ -1409,8 +1419,17 @@ kk_compile_depth_stencil_state(struct kk_device *device,
 static void
 kk_msl_copy(struct msl_compile_data *dst, const struct msl_compile_data *src)
 {
-   dst->code = ralloc_strdup(NULL, src->code);
-   dst->entrypoint_name = ralloc_strdup(NULL, src->entrypoint_name);
+   {
+      static unsigned long traced;
+      if (traced++ < 40)
+         fprintf(stderr, "kk: msl_copy dst %p src %p code %p entry %p\n",
+                 (void*)dst, (const void*)src, src ? (void*)src->code : NULL,
+                 src ? (void*)src->entrypoint_name : NULL);
+   }
+   /* A pipeline that carries no MSL for a stage (a mesh or task program lives in its own slot, not the stage's) has
+      no code here: ralloc_strdup on NULL dereferenced it and crashed the driver */
+   dst->code = src->code ? ralloc_strdup(NULL, src->code) : NULL;
+   dst->entrypoint_name = src->entrypoint_name ? ralloc_strdup(NULL, src->entrypoint_name) : NULL;
 }
 
 /* Copies all msl shader data to the vertex and gathers information for pipeline
@@ -1422,6 +1441,15 @@ gather_graphics_pipeline_create_info(
 {
    assert(state && shader_count >= 2 &&
           "state, vertex and fragment shaders are a must");
+   {
+      static unsigned long traced;
+      if (traced++ < 20 || (shaders[0] && shaders[0]->vk.stage >= MESA_SHADER_TASK))
+         fprintf(stderr, "kk: gather state %p rp %p s0 %p s1 %p stages %d %d\n",
+                 (void*)state, state ? (void*)state->rp : NULL,
+                 (void*)shaders[0], (void*)shaders[1],
+                 shaders[0] ? (int)shaders[0]->vk.stage : -1,
+                 shaders[1] ? (int)shaders[1]->vk.stage : -1);
+   }
    struct kk_shader *vs = shaders[0];
    struct kk_shader_info *info = &vs->info;
 
@@ -1473,6 +1501,10 @@ gather_graphics_pipeline_create_info(
    for (uint32_t i = 1; i < shader_count; ++i) {
       struct kk_shader *s = shaders[i];
       mesa_shader_stage stage = s->info.stage;
+      if (vs->info.stage >= MESA_SHADER_TASK || s->info.stage >= MESA_SHADER_TASK)
+         fprintf(stderr, "kk: copy stage %d from %p (code %p) into %p of the %d shader\n",
+                 (int)stage, (void*)s, (void*)s->msl_data[stage].code, (void*)vs,
+                 (int)vs->info.stage);
       kk_msl_copy(&vs->msl_data[stage], &s->msl_data[stage]);
 
       info->vs.additional_stages_bits |= BITFIELD_BIT(stage);
@@ -1480,13 +1512,21 @@ gather_graphics_pipeline_create_info(
       if (s->info.stage == MESA_SHADER_TESS_CTRL)
          info->vs.tess_local_thread_size = s->info.tess.tcs_output_patch_size;
 
+      if (s->info.stage == MESA_SHADER_MESH)
+         info->vs.mesh_local_thread_size = s->info.cs.local_size.x;
+
+      if (s->info.stage == MESA_SHADER_TASK)
+         info->vs.object_local_thread_size = s->info.cs.local_size.x;
+
       if (s->info.stage == MESA_SHADER_GEOMETRY) {
          kk_msl_copy(&vs->gs_main, &s->gs_main);
          gs = s;
       }
    }
 
-   uint8_t topology = state->ia->primitive_topology;
+   /* A mesh pipeline has no input assembly: its primitives come from the mesh program, not from ia, so state->ia is
+      legitimately NULL here and dereferencing it crashed the driver on the game's shipped mesh pipeline */
+   uint8_t topology = state->ia ? state->ia->primitive_topology : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
    if (info->vs.additional_stages_bits & BITFIELD_BIT(MESA_SHADER_TESS_CTRL)) {
       /* TODO_KOSMICKRISP Hackity hack */
       struct kk_shader *tesc = shaders[1];
@@ -1520,21 +1560,60 @@ gather_graphics_pipeline_create_info(
       vk_primitive_topology_to_mtl_primitive_topology_class(topology);
 }
 
+/* FNV-1a of a shader's MSL text: it lets a dump of it (MESA_KK_DUMP_MSL) be matched to the pipeline that made it, which
+   a hash of the source is the only way to do without a name for each program in the log */
+uint32_t
+msl_text_hash(const char *s)
+{
+   uint32_t h = 2166136261u;
+   if (s == NULL)
+      return 0u;
+   for (; *s; s++) {
+      h ^= (unsigned char)*s;
+      h *= 16777619u;
+   }
+   return h;
+}
+
+/* A Metal pipeline is compiled the first time a program is drawn with, and a driver compile is the one place a
+   single command can cost seconds: a queue that waits past Metal's budget is reported as a timeout, and the device
+   is lost. Time each graphics pipeline creation and name the slow ones */
+static void
+note_pipeline_compile(uint64_t t0, const char *what)
+{
+   const char *env = getenv("MESA_KK_SLOW_PIPELINE_MS");
+   uint64_t ms = (os_time_get_nano() - t0) / 1000000u;
+   uint64_t limit = env ? (uint64_t)atoi(env) : 100u;
+   if (ms >= limit)
+      fprintf(stderr, "kk: a %s pipeline took %llu ms to compile\n", what, (unsigned long long)ms);
+}
+
 static VkResult
 kk_compile_graphics_pipeline(struct kk_device *device, struct kk_shader *vs)
 {
+    {
+        static unsigned long traced;
+        if (traced++ < 20 || (vs && vs->vk.stage >= MESA_SHADER_TASK))
+            fprintf(stderr, "kk: gp enter vs %p stage %d\n", (void*)vs, vs ? (int)vs->vk.stage : -1);
+    }
    struct kk_physical_device *pdev = kk_device_physical(device);
 
    VkResult result = VK_SUCCESS;
    struct kk_pipeline_handles *pipe = &vs->pipeline;
-   mesa_shader_stage vs_stage = MESA_SHADER_VERTEX;
+   /* A mesh shader is the pipeline's geometry stage, so it must not be built as a compute pre-pass; the object
+      (task) shader that precedes it is an optional second function of the same pipeline */
+   const bool is_mesh =
+      vs->info.stage == MESA_SHADER_MESH ||
+      (vs->info.vs.additional_stages_bits & BITFIELD_BIT(MESA_SHADER_MESH)) != 0;
+   mesa_shader_stage vs_stage = is_mesh ? MESA_SHADER_MESH : MESA_SHADER_VERTEX;
 
    /* When tessellation or geometry shaders are present, the pair that will be
     * used for the Metal render pipeline will be the fragment shader and the
     * previous stage. This means that any shader before that needs to be a
     * compute pipeline to be launched before the render pipeline. */
    uint32_t stages_bits = vs->info.vs.additional_stages_bits;
-   pipe->gfx.pre_render_count = util_bitcount(stages_bits) - 1u;
+   pipe->gfx.pre_render_count =
+      is_mesh ? 0u : util_bitcount(stages_bits) - 1u;
    for (uint32_t i = 0u; i < pipe->gfx.pre_render_count; ++i) {
       uint32_t local_thread_size = vs_stage == MESA_SHADER_TESS_CTRL
                                       ? vs->info.vs.tess_local_thread_size
@@ -1571,6 +1650,17 @@ kk_compile_graphics_pipeline(struct kk_device *device, struct kk_shader *vs)
                                           vs_data->entrypoint_name);
 
    const struct msl_compile_data *fs_data = &vs->msl_data[MESA_SHADER_FRAGMENT];
+   {
+      /* Which pipeline is which program: the stage, whether it has a fragment stage, and a hash of each stage's MSL, so a
+         dump can be matched to this line. Bounded: a run builds a few hundred of these */
+      static unsigned long told;
+      if (!(vs->info.vs.additional_stages_bits & BITFIELD_BIT(MESA_SHADER_FRAGMENT)) || told++ < 200)
+         fprintf(stderr, "kk: pipeline stage %d, fragment %d, vs MSL %zu bytes hash %08x, fs MSL %zu bytes hash %08x\n",
+                 (int)vs->info.stage,
+                 (vs->info.vs.additional_stages_bits & BITFIELD_BIT(MESA_SHADER_FRAGMENT)) != 0u,
+                 vs_data->code ? strlen(vs_data->code) : 0u, msl_text_hash(vs_data->code),
+                 fs_data->code ? strlen(fs_data->code) : 0u, msl_text_hash(fs_data->code));
+   }
    mtl_library *fragment_library = mtl_new_library(
       device->mtl_compiler_handle, fs_data->code, pdev->info.msl_version,
       MTL_MATH_MODE_FAST, MTL_MATH_FLOATING_POINT_FUNCTIONS_FAST);
@@ -1581,6 +1671,50 @@ kk_compile_graphics_pipeline(struct kk_device *device, struct kk_shader *vs)
    mtl_function_descriptor *fragment_function =
       mtl_new_library_function_descriptor(fragment_library,
                                           fs_data->entrypoint_name);
+
+   if (is_mesh) {
+      mtl_function_descriptor *object_function = NULL;
+      mtl_library *object_library = NULL;
+
+      if (vs->info.vs.additional_stages_bits & BITFIELD_BIT(MESA_SHADER_TASK)) {
+         const struct msl_compile_data *task_data =
+            &vs->msl_data[MESA_SHADER_TASK];
+         object_library = mtl_new_library(
+            device->mtl_compiler_handle, task_data->code, pdev->info.msl_version,
+            MTL_MATH_MODE_FAST, MTL_MATH_FLOATING_POINT_FUNCTIONS_FAST);
+         if (object_library == NULL) {
+            result = VK_ERROR_INVALID_SHADER_NV;
+            goto release_fragment;
+         }
+         object_function = mtl_new_library_function_descriptor(
+            object_library, task_data->entrypoint_name);
+      }
+
+      /* The driver rejects a non-zero object threadgroup size when the pipeline has no object function:
+         "maxTotalThreadsPerObjectThreadgroup mismatch between shader and descriptor". Measured on an M5. */
+      const uint32_t object_threads =
+         object_function != NULL
+            ? MAX2(vs->info.vs.object_local_thread_size, 1u)
+            : 0u;
+
+      pipe->gfx.render = mtl_new_mesh_pipeline_state(
+         device->mtl_compiler_handle, vertex_function, object_function,
+         fragment_function, object_threads,
+         MAX2(vs->info.vs.mesh_local_thread_size, 1u),
+         vs->info.vs.color_attachment_count, vs->info.vs.rt_formats);
+      if (pipe->gfx.render == NULL) {
+         result = VK_ERROR_INVALID_SHADER_NV;
+         fprintf(stderr, "kk: the Metal state of a mesh pipeline could not be made (stage %d, %u color attachments, mesh "
+                         "local %u, object %u)\n", (int)vs->info.stage, vs->info.vs.color_attachment_count,
+                 MAX2(vs->info.vs.mesh_local_thread_size, 1u), object_threads);
+      }
+
+      if (object_function != NULL)
+         mtl_release(object_function);
+      if (object_library != NULL)
+         mtl_release(object_library);
+      goto release_fragment;
+   }
 
    mtl_render_pipeline_descriptor *pipeline_descriptor =
       mtl_new_render_pipeline_descriptor();
@@ -1618,12 +1752,17 @@ kk_compile_graphics_pipeline(struct kk_device *device, struct kk_shader *vs)
          pipeline_descriptor, vs->info.vs.sample_count);
    }
 
-   pipe->gfx.render =
-      mtl_new_render_pipeline(device->mtl_compiler_handle, pipeline_descriptor);
+   {
+      uint64_t t_compile = os_time_get_nano();
+      pipe->gfx.render =
+         mtl_new_render_pipeline(device->mtl_compiler_handle, pipeline_descriptor);
+      note_pipeline_compile(t_compile, "graphics");
+   }
    if (pipe->gfx.render == NULL)
       result = VK_ERROR_INVALID_SHADER_NV;
 
    mtl_release(pipeline_descriptor);
+release_fragment:
    mtl_release(fragment_function);
    mtl_release(fragment_library);
 destroy_vertex:
@@ -1799,11 +1938,22 @@ kk_compile_shaders(struct vk_device *device, uint32_t shader_count,
          kk_compile_compute_pipeline(dev, &s->msl_data[MESA_SHADER_COMPUTE],
                                      local_size_threads, &s->pipeline.cs);
    } else {
+      {
+         static unsigned long traced;
+         if (traced++ < 20)
+            fprintf(stderr, "kk: about to gather state %p count %u\n", (void*)state, total_shaders);
+      }
       gather_graphics_pipeline_create_info(state, shaders, total_shaders);
+      {
+         static unsigned long traced;
+         if (traced++ < 20)
+            fprintf(stderr, "kk: gathered, about to compile %p\n", (void*)shaders[0]);
+      }
       result = kk_compile_graphics_pipeline(dev, shaders[0]);
 
-      /* Free generated fragment shader */
-      if (shader_count != total_shaders)
+      /* Free generated fragment shader, which a pipeline without one does not have: destroying the nil entry
+         dereferenced it and crashed the driver instead of failing the pipeline */
+      if (shader_count != total_shaders && shaders[shader_count] != NULL)
          kk_shader_destroy(&dev->vk, shaders[shader_count], pAllocator);
    }
 
@@ -1958,8 +2108,9 @@ kk_cmd_bind_graphics_shader(struct kk_cmd_buffer *cmd,
    cmd->state.shaders[stage] = shader;
    cmd->state.dirty_shaders |= BITFIELD_BIT(stage);
 
-   /* Relevant pipeline data is only stored in vertex shaders */
-   if (stage != MESA_SHADER_VERTEX)
+   /* Relevant pipeline data is only stored in vertex shaders, and a stage bound to no shader has none: a null entry of
+      vkCmdBindShadersEXT clears the stage, which a mesh pipeline does to the vertex stage it does not use */
+   if (stage != MESA_SHADER_VERTEX || shader == NULL)
       return;
 
    bool requires_dynamic_depth_stencil = shader->pipeline.gfx.ds_handle == NULL;

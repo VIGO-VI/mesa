@@ -82,6 +82,16 @@ optimize(nir_shader *nir)
    NIR_PASS(_, nir, nir_lower_explicit_io,
             nir_var_mem_global | nir_var_mem_ubo | nir_var_mem_ssbo,
             nir_address_format_64bit_global);
+   /* The payload lives in both task and mesh shaders, so this must run outside the compute block */
+   if (nir->info.stage == MESA_SHADER_TASK || nir->info.stage == MESA_SHADER_MESH) {
+   /* Payload variables become explicit types before their accesses are lowered to byte offsets */
+   NIR_PASS(_, nir, nir_lower_vars_to_explicit_types, nir_var_mem_task_payload,
+            glsl_get_natural_size_align_bytes);
+   /* The task payload is raw bytes in Metal, so a payload variable access becomes a byte offset into the struct */
+   NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_task_payload,
+            nir_address_format_32bit_offset);
+   }
+
    if (nir->info.stage == MESA_SHADER_COMPUTE) {
       if (!nir->info.shared_memory_explicit_layout) {
          /* There may be garbage in shared_size, but it's the job of
@@ -95,6 +105,7 @@ optimize(nir_shader *nir)
       }
       NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_shared,
                nir_address_format_32bit_offset);
+  
    }
 
    NIR_PASS(_, nir, nir_lower_io, nir_var_shader_in | nir_var_shader_out,
@@ -126,6 +137,8 @@ stage_from_filename(const char *filename)
       {.name = ".frag.", .stage = MESA_SHADER_FRAGMENT},
       {.name = ".vert.", .stage = MESA_SHADER_VERTEX},
       {.name = ".comp.", .stage = MESA_SHADER_COMPUTE},
+      {.name = ".mesh.", .stage = MESA_SHADER_MESH},
+      {.name = ".task.", .stage = MESA_SHADER_TASK},
    };
    for (int i = 0; i < ARRAY_SIZE(stage_mappings); i++) {
       if (strstr(filename, stage_mappings[i].name))

@@ -153,6 +153,9 @@ struct kk_graphics_state {
    bool is_depth_stencil_dynamic;
    bool is_cull_front_and_back;
    bool need_to_start_render_pass;
+   /* set by kk_flush_pipeline when no bound vertex, mesh or task stage carries a Metal pipeline state: the draw cannot be
+      encoded, so the caller skips it rather than hand Metal a state it does not have */
+   bool no_pipeline;
 
    enum kk_dirty dirty;
    uint32_t pipeline_sample_count;

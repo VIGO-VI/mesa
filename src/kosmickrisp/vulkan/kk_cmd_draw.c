@@ -981,6 +981,7 @@ kk_flush_pipeline(struct kk_cmd_buffer *cmd)
    struct kk_graphics_state *gfx = &cmd->state.gfx;
    struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
 
+   gfx->no_pipeline = false; /* set again below when this draw's stages carry no state */
    /* Depth/stencil state may be dynamic, handle it as part of the pipeline. */
    if (cmd->state.gfx.is_depth_stencil_dynamic &&
        (IS_DIRTY(DS_DEPTH_TEST_ENABLE) | IS_DIRTY(DS_DEPTH_WRITE_ENABLE) |
@@ -997,9 +998,44 @@ kk_flush_pipeline(struct kk_cmd_buffer *cmd)
       mtl_set_depth_stencil_state(enc, gfx->depth_stencil_state);
    }
 
-   if (IS_SHADER_DIRTY(VERTEX)) {
-      struct kk_shader *vs = cmd->state.shaders[MESA_SHADER_VERTEX];
-      mtl_render_set_pipeline_state(enc, vs->pipeline.gfx.render);
+   /* The geometry stage of a mesh pipeline is MESH (with TASK before it), not VERTEX, and the pipeline object hangs
+      off the first stage the application bound. Testing only VERTEX left a mesh pipeline unbound and Metal encoded the
+      draw with no pipeline at all. */
+   if (IS_SHADER_DIRTY(VERTEX) || IS_SHADER_DIRTY(MESH) || IS_SHADER_DIRTY(TASK)) {
+      /* The Metal pipeline state belongs to the pipeline, and only the stage that was compiled into it carries it. A mesh
+         pipeline's task stage is a shader object of its own with none, so a draw that has VERTEX and MESH cleared must not
+         fall back to it: Metal's setRenderPipelineState with NULL dereferences the state and the driver crashes. Take the
+         first stage that carries one, and never hand Metal a null. */
+      const mesa_shader_stage order[3] = {MESA_SHADER_VERTEX, MESA_SHADER_MESH, MESA_SHADER_TASK};
+      struct kk_shader *vs = NULL;
+      uint32_t bound = 0;
+      for (uint32_t i = 0; i < 3; i++) {
+         struct kk_shader *s = cmd->state.shaders[order[i]];
+         if (s == NULL)
+            continue;
+         bound++;
+         if (s->pipeline.gfx.render != NULL) {
+            vs = s;
+            break;
+         }
+      }
+      gfx->no_pipeline = vs == NULL;
+      if (vs != NULL) {
+         mtl_render_set_pipeline_state(enc, vs->pipeline.gfx.render);
+      }
+      else if (bound) {
+         static unsigned long told;
+         if (told++ < 8) {
+            char which[64] = "";
+            for (uint32_t i = 0; i < 3; i++)
+               if (cmd->state.shaders[order[i]] != NULL)
+                  snprintf(which + strlen(which), sizeof which - strlen(which), "%s%s",
+                           which[0] ? "," : "", order[i] == MESA_SHADER_VERTEX ? "vertex" :
+                           order[i] == MESA_SHADER_MESH ? "mesh" : "task");
+            fprintf(stderr, "kk: a draw reached the encoder with no Metal pipeline state (bound: %s), so none is set\n",
+                    which);
+         }
+      }
       if (gfx->depth_stencil_state)
          mtl_set_depth_stencil_state(enc, gfx->depth_stencil_state);
    }
@@ -2351,6 +2387,8 @@ kk_draw(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
    struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
 
    kk_flush_gfx_state(cmd);
+   if (cmd->state.gfx.no_pipeline)
+      return; /* no Metal pipeline state for this draw, so no draw: encoding it crashed the Metal driver */
 
    data->restart = dyn->ia.primitive_restart_enable;
    data->restart_index = dyn->ia.primitive_restart_index;
@@ -2583,6 +2621,89 @@ kk_CmdDrawMultiIndexedEXT(VkCommandBuffer commandBuffer, uint32_t drawCount,
       kk_draw(cmd, data);
 
    ralloc_free(data);
+}
+
+/* TODO_KOSMICKRISP: the mesh and task pipeline supplies these threadgroup sizes
+ * once pipeline creation lands. Until then they are zero, so Metal rejects a
+ * mesh draw. No app can bind a mesh pipeline yet, so the draw is not reached. */
+static const uint32_t kk_mesh_threads_unset[3] = {0, 0, 0};
+
+/* Experimental (VK_EXT_mesh_shader). Flush the graphics state and return the
+ * render encoder for a mesh draw. Mesh draws skip kk_draw: there is no vertex
+ * stage to unroll, tessellate or predicate.
+ * TODO_KOSMICKRISP: conditional rendering does not apply to mesh draws yet. */
+static mtl_render_encoder *
+kk_mesh_draw_begin(struct kk_cmd_buffer *cmd)
+{
+   kk_flush_gfx_state(cmd);
+
+   /* Same as the loop in kk_draw, which flushes again for a pending pass. */
+   if (cmd->state.gfx.need_to_start_render_pass)
+      kk_flush_gfx_state(cmd);
+
+   /* A mesh draw whose bound stage carries no Metal pipeline state cannot be encoded: Metal's setRenderPipelineState with
+      none dereferences the state and the driver crashes, and encoding the draw with another pipeline is a wrong draw. */
+   if (cmd->state.gfx.no_pipeline)
+      return NULL;
+   return cs_get_render(cmd);
+}
+
+/* Experimental (VK_EXT_mesh_shader). Direct mesh threadgroup draw. */
+VKAPI_ATTR void VKAPI_CALL
+kk_CmdDrawMeshTasksEXT(VkCommandBuffer commandBuffer, uint32_t groupCountX,
+                       uint32_t groupCountY, uint32_t groupCountZ)
+{
+   /* Metal validation dislikes empty calls */
+   if (groupCountX == 0 || groupCountY == 0 || groupCountZ == 0)
+      return;
+
+   VK_FROM_HANDLE(kk_cmd_buffer, cmd, commandBuffer);
+
+   mtl_render_encoder *enc = kk_mesh_draw_begin(cmd);
+   if (enc == NULL)
+      return;
+   mtl_draw_mesh_threadgroups(enc, groupCountX, groupCountY, groupCountZ,
+                              kk_mesh_threads_unset, kk_mesh_threads_unset);
+}
+
+/* Experimental (VK_EXT_mesh_shader). Indirect mesh threadgroup draws. This is
+ * the entry point that VK_EXT_mesh_shader requires. The runtime forwards the
+ * non-2 names to it. Each draw reads three uint32 group counts. */
+VKAPI_ATTR void VKAPI_CALL
+kk_CmdDrawMeshTasksIndirect2EXT(VkCommandBuffer commandBuffer,
+                                const VkDrawIndirect2InfoKHR *pInfo)
+{
+   if (pInfo->drawCount == 0)
+      return;
+
+   VK_FROM_HANDLE(kk_cmd_buffer, cmd, commandBuffer);
+
+   mtl_render_encoder *enc = kk_mesh_draw_begin(cmd);
+   if (enc == NULL)
+      return;
+   for (uint32_t i = 0; i < pInfo->drawCount; i++) {
+      uint64_t addr =
+         pInfo->addressRange.address + i * pInfo->addressRange.stride;
+      mtl_draw_mesh_threadgroups_indirect(enc, addr, kk_mesh_threads_unset,
+                                          kk_mesh_threads_unset);
+   }
+}
+
+/* Experimental (VK_EXT_mesh_shader). Indirect count mesh draws. Metal has no
+ * mesh draw that reads its count from a buffer, so this fails the command
+ * buffer instead of dropping the draws in silence.
+ * TODO_KOSMICKRISP: predicate each draw on the count, as
+ * kk_CmdDrawIndirectCount2KHR does, once a predicated mesh path exists. */
+VKAPI_ATTR void VKAPI_CALL
+kk_CmdDrawMeshTasksIndirectCount2EXT(VkCommandBuffer commandBuffer,
+                                     const VkDrawIndirectCount2InfoKHR *pInfo)
+{
+   if (pInfo->maxDrawCount == 0)
+      return;
+
+   VK_FROM_HANDLE(kk_cmd_buffer, cmd, commandBuffer);
+
+   vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
 }
 
 VKAPI_ATTR void VKAPI_CALL

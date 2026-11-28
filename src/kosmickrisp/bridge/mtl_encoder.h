@@ -144,6 +144,18 @@ void mtl_draw_indexed_primitives_indirect(mtl_render_encoder *encoder,
                                           uint64_t index_buffer_length,
                                           uint64_t addr);
 
+/* Experimental (VK_EXT_mesh_shader): direct and indirect mesh threadgroup
+ * draws. A mesh-only pipeline passes {0, 0, 0} as threads_per_object. */
+void mtl_draw_mesh_threadgroups(mtl_render_encoder *encoder, uint32_t grid_x,
+                                uint32_t grid_y, uint32_t grid_z,
+                                const uint32_t threads_per_object[3],
+                                const uint32_t threads_per_mesh[3]);
+
+void mtl_draw_mesh_threadgroups_indirect(mtl_render_encoder *encoder,
+                                         uint64_t addr,
+                                         const uint32_t threads_per_object[3],
+                                         const uint32_t threads_per_mesh[3]);
+
 void mtl_compute_write_timestamp(mtl_compute_encoder *encoder,
                                  mtl_counter_heap *heap, uint32_t index);
 

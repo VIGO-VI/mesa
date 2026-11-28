@@ -506,6 +506,69 @@ mtl_draw_indexed_primitives_indirect(mtl_render_encoder *encoder,
    }
 }
 
+/* Experimental (VK_EXT_mesh_shader). Metal needs macOS 26 SDK headers for the
+ * mesh draw selectors. On an older SDK the draw is dropped, and the first drop
+ * is logged. */
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
+static void
+mtl_mesh_draw_unavailable(void)
+{
+   static bool warned = false;
+   if (!warned) {
+      warned = true;
+      fprintf(stderr, "kk: mesh shader draw dropped, the SDK lacks "
+                      "drawMeshThreadgroups (needs macOS 26)\n");
+   }
+}
+#endif
+
+/* Experimental (VK_EXT_mesh_shader). A mesh-only pipeline passes {0, 0, 0} as
+ * threads_per_object. */
+void
+mtl_draw_mesh_threadgroups(mtl_render_encoder *encoder, uint32_t grid_x,
+                           uint32_t grid_y, uint32_t grid_z,
+                           const uint32_t threads_per_object[3],
+                           const uint32_t threads_per_mesh[3])
+{
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
+   @autoreleasepool {
+      id<MTL4RenderCommandEncoder> enc = (id<MTL4RenderCommandEncoder>)encoder;
+      [enc drawMeshThreadgroups:MTLSizeMake(grid_x, grid_y, grid_z)
+          threadsPerObjectThreadgroup:MTLSizeMake(threads_per_object[0],
+                                                  threads_per_object[1],
+                                                  threads_per_object[2])
+            threadsPerMeshThreadgroup:MTLSizeMake(threads_per_mesh[0],
+                                                  threads_per_mesh[1],
+                                                  threads_per_mesh[2])];
+   }
+#else
+   mtl_mesh_draw_unavailable();
+#endif
+}
+
+/* Experimental (VK_EXT_mesh_shader). The buffer at addr holds three uint32
+ * threadgroup counts, the layout of MTLDispatchThreadgroupsIndirectArguments. */
+void
+mtl_draw_mesh_threadgroups_indirect(mtl_render_encoder *encoder, uint64_t addr,
+                                    const uint32_t threads_per_object[3],
+                                    const uint32_t threads_per_mesh[3])
+{
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
+   @autoreleasepool {
+      id<MTL4RenderCommandEncoder> enc = (id<MTL4RenderCommandEncoder>)encoder;
+      [enc drawMeshThreadgroupsWithIndirectBuffer:addr
+                      threadsPerObjectThreadgroup:MTLSizeMake(threads_per_object[0],
+                                                              threads_per_object[1],
+                                                              threads_per_object[2])
+                        threadsPerMeshThreadgroup:MTLSizeMake(threads_per_mesh[0],
+                                                              threads_per_mesh[1],
+                                                              threads_per_mesh[2])];
+   }
+#else
+   mtl_mesh_draw_unavailable();
+#endif
+}
+
 void
 mtl_compute_write_timestamp(mtl_compute_encoder *encoder,
                             mtl_counter_heap *heap, uint32_t index)
