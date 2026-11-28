@@ -48,6 +48,10 @@ mtl_new_library(mtl_compiler *compiler, const char *src,
       opts.languageVersion = (MTLLanguageVersion)msl_version;
       opts.mathMode = (MTLMathMode)math_mode;
       opts.mathFloatingPointFunctions = (MTLMathFloatingPointFunctions)math_fp_fns;
+      /* Favour compile time and size: our compute kernels run to 110 KB of SPIR-V, and the default optimisation level
+         makes MTLCompilerService give up with XPC_ERROR_CONNECTION_INTERRUPTED on the largest of them. */
+      if ([opts respondsToSelector:@selector(setOptimizationLevel:)])
+         opts.optimizationLevel = MTLLibraryOptimizationLevelSize;
 
       MTL4LibraryDescriptor *desc = [[MTL4LibraryDescriptor new] autorelease];
       desc.source = ns_src;
