@@ -80,6 +80,10 @@ kk_alloc_bo(struct kk_device *dev, struct vk_object_base *log_obj,
    bo->cpu = mtl_get_contents(map);
 
    kk_device_add_heap_to_residency_set(dev, handle);
+   /* diagnostic: with the no-heap-buffer fallback the buffer is its own allocation, so the heap does not
+      make it resident and it must be registered itself */
+   if (getenv("MESA_KK_NO_HEAP_BUFFERS"))
+      kk_device_add_buffer_to_residency_set(dev, map);
 
    *bo_out = bo;
    return result;
