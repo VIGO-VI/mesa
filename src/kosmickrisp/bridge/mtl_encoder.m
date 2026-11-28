@@ -464,6 +464,15 @@ mtl_draw_indexed_primitives(mtl_render_encoder *encoder,
       id<MTL4RenderCommandEncoder> enc = (id<MTL4RenderCommandEncoder>)encoder;
       MTLIndexType ndx_type = (MTLIndexType)index_type;
       MTLPrimitiveType primitive = (MTLPrimitiveType)primitve_type;
+      /* The arguments Metal receives for an indexed draw, beside the index range the caller computed: the first 200
+         draws only, which is enough to compare a wrong draw against its pass and bind lines */
+      {
+         static unsigned long traced;
+         if (traced++ < 200)
+            fprintf(stderr, "mtl: indexed draw count %u type %d addr %#llx len %llu\n",
+                    index_count, (int)index_type, (unsigned long long)index_addr,
+                    (unsigned long long)index_buffer_length);
+      }
       [enc drawIndexedPrimitives:primitive
                       indexCount:index_count
                        indexType:ndx_type
