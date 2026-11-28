@@ -2050,6 +2050,7 @@ jump_instr_to_msl(struct nir_to_msl_ctx *ctx, nir_jump_instr *jump)
 static const char *
 alu_fp_math_mode_pragma(struct nir_to_msl_ctx *ctx, const nir_alu_instr *alu)
 {
+   return NULL; /* pragma-free required: any scope breaks the largest program */
    unsigned fp_math_ctrl = alu->fp_math_ctrl;
 
    /* TODO_KOSMICKRISP Investigate why bcsel do not have inf nan preserve */
