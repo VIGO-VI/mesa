@@ -1562,6 +1562,8 @@ kk_flush_gfx_state(struct kk_cmd_buffer *cmd)
 
    kk_flush_render_pass(cmd);
    kk_flush_pipeline(cmd);
+   if (gfx->no_pipeline)
+      return; /* the draw is not encoded; the caller sees the flag and returns before issuing it */
 
    if (desc->push_dirty)
       kk_cmd_buffer_flush_push_descriptors(cmd, desc);
