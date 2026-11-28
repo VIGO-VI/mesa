@@ -1022,6 +1022,16 @@ kk_flush_pipeline(struct kk_cmd_buffer *cmd)
       gfx->no_pipeline = vs == NULL;
       if (vs != NULL) {
          mtl_render_set_pipeline_state(enc, vs->pipeline.gfx.render);
+         /* Name the program this pass draws with, by the hash of its MSL, so a dump of that program (MESA_KK_DUMP_MSL)
+            can be matched to the pass that used it */
+         {
+            static unsigned long told;
+            if (told++ < 400)
+               fprintf(stderr, "kk: a %ux%u pass draws with stage %d, vs MSL hash %08x, fs MSL hash %08x\n",
+                       gfx->render.area.extent.width, gfx->render.area.extent.height,
+                       (int)vs->info.stage, msl_text_hash(vs->msl_data[MESA_SHADER_VERTEX].code),
+                       msl_text_hash(vs->msl_data[MESA_SHADER_FRAGMENT].code));
+         }
       }
       else if (bound) {
          static unsigned long told;
