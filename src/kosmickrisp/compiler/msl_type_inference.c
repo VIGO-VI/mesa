@@ -864,6 +864,36 @@ msl_infer_types(nir_shader *shader)
    nir_foreach_function_impl(impl, shader) {
       nir_foreach_block(block, impl) {
          nir_foreach_instr(instr, block) {
+            /* A store names the type of the value it writes. Some constants reach the emitter only through such a
+               value, with no ALU instruction to give them a type, so this is the only type they ever get. */
+            if (instr->type == nir_instr_type_intrinsic) {
+               nir_intrinsic_instr *store = nir_instr_as_intrinsic(instr);
+               switch (store->intrinsic) {
+               case nir_intrinsic_store_output:
+               case nir_intrinsic_store_per_vertex_output:
+               case nir_intrinsic_store_per_primitive_output: {
+                  ti_type type = ti_type_from_nir(nir_intrinsic_src_type(store));
+                  set_type(types, &store->src[0], type);
+                  set_type(types, store->src[0].ssa, type);
+
+                  /* A vector construct of constants has no type of its own and vecN propagates none, so its
+                     operands take the type the store names. nir_def_instr is the accessor; a nir_def holds no
+                     parent pointer in this tree. */
+                  nir_instr *def_instr = nir_def_instr(store->src[0].ssa);
+                  if (def_instr && def_instr->type == nir_instr_type_alu) {
+                     nir_alu_instr *alu = nir_instr_as_alu(def_instr);
+                     const nir_op_info *info = &nir_op_infos[alu->op];
+                     for (unsigned i = 0; i < info->num_inputs; i++) {
+                        set_type(types, &alu->src[i].src, type);
+                        set_type(types, alu->src[i].src.ssa, type);
+                     }
+                  }
+                  break;
+               }
+               default:
+                  break;
+               }
+            }
             infer_types_from_instr(types, instr);
          }
       }
