@@ -55,7 +55,11 @@ mtl_start_gpu_capture(mtl_device *mtl_dev_handle, const char *directory)
          captureDesc.outputURL = [NSURL fileURLWithPath: capture_path];
       }
 
+      fprintf(stderr, "kk capture: dir %s, writes a document %d\n", directory ? directory : "(none)",
+              (int)[captureMgr supportsDestination: MTLCaptureDestinationGPUTraceDocument]);
       NSError *err = nil;
+      fprintf(stderr, "kk capture: destination %d, url %s\n", (int)captureDesc.destination,
+              captureDesc.outputURL ? [[captureDesc.outputURL path] UTF8String] : "(none)");
       if (![captureMgr startCaptureWithDescriptor:captureDesc error:&err]) {
          fprintf(stderr, "Failed to automatically start GPU capture session (Error code %li) using startCaptureWithDescriptor: %s\n",
                  (long)err.code, err.localizedDescription.UTF8String);

@@ -348,6 +348,19 @@ kk_CmdBeginRendering(VkCommandBuffer commandBuffer,
       /* Render targets are always arrays */
       mtl_render_pass_descriptor_set_render_target_array_length(
          pass_descriptor, layer_count ? layer_count : 1u);
+
+      /* A pass this large is where the GPU has stopped making progress. Name its attachments and the bytes they hold, so
+         they can be held against Metal's limits (maxColorAttachmentBytesPerSample, and the device's own) */
+      if (render->area.extent.width >= 8192 || render->area.extent.height >= 8192) {
+         static unsigned long told;
+         if (told++ < 16)
+            fprintf(stderr, "kk: a %ux%u pass, %u samples, %u layers, %u colour attachments, depth format %d, "
+                            "stencil format %d, colour0 format %d\n",
+                    render->area.extent.width, render->area.extent.height, render->samples,
+                    layer_count ? layer_count : 1u, render->color_att_count, (int)render->depth_att.vk_format,
+                    (int)render->stencil_att.vk_format,
+                    render->color_att_count ? (int)render->color_att[0].vk_format : -1);
+      }
    }
 
    /* Check if we are rendering to the whole framebuffer. Required to understand
@@ -1524,6 +1537,12 @@ kk_flush_gfx_state(struct kk_cmd_buffer *cmd)
    struct kk_graphics_state *gfx = &cmd->state.gfx;
    struct kk_descriptor_state *desc = &gfx->descriptors;
 
+   {
+      static unsigned long traced;
+      if (traced++ < 40)
+         fprintf(stderr, "kk: flush_gfx_state dirty_shaders %#x gfx_dirty %#x\n",
+                 cmd->state.dirty_shaders, gfx->dirty);
+   }
    kk_flush_render_pass(cmd);
    kk_flush_pipeline(cmd);
 
@@ -1824,6 +1843,18 @@ kk_dispatch_draw(struct kk_cmd_buffer *cmd, struct kk_draw_data data)
       if (data.index.el_size_B) {
          struct kk_addr_range index_range =
             kk_sanitize_index_range(cmd, data.index.gpu);
+         {
+            static unsigned long traced;
+            if (traced++ < 12)
+               fprintf(stderr, "kk draw: enc %p argtbl %p prim %d count %llu inst %llu vtx %llu "
+                       "index %#llx len %llu el %u\n",
+                       (void*)enc, (void*)cmd->argument_table, (int)data.primitive_type,
+                       (unsigned long long)data.grid.size.x,
+                       (unsigned long long)data.grid.size.y,
+                       (unsigned long long)data.grid.size.z,
+                       (unsigned long long)index_range.addr,
+                       (unsigned long long)index_range.range, data.index.el_size_B);
+         }
          mtl_draw_indexed_primitives(
             enc, data.primitive_type, data.grid.size.x,
             index_size_in_bytes_to_mtl_index_type(data.index.el_size_B),

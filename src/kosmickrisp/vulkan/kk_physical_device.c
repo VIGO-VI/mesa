@@ -1147,6 +1147,19 @@ kk_parse_environment_options(struct kk_physical_device *pdev)
       settings->disabled_workarounds |= BITFIELD64_BIT(10);
       settings->disabled_workarounds |= BITFIELD64_BIT(19);
    }
+
+   /* Force a workaround on that this macOS or this GPU family masks off, to test whether Metal still needs it:
+      MESA_KK_FORCE_WORKAROUNDS=4,5 clears those bits of disabled_workarounds. */
+   const char *force = getenv("MESA_KK_FORCE_WORKAROUNDS");
+   if (force) {
+      for (const char *f = force; *f;) {
+         int index = atoi(f);
+         settings->disabled_workarounds &= ~BITFIELD64_BIT(index);
+         fprintf(stderr, "kk: workaround %d forced on\n", index);
+         f += strcspn(f, ",");
+         if (*f == ',') f++;
+      }
+   }
 }
 
 VkResult

@@ -55,7 +55,13 @@ mtl_residency_set_commit(mtl_residency_set *residency_set)
 {
    @autoreleasepool {
       id<MTLResidencySet> set = (id<MTLResidencySet>)residency_set;
+      /* a commit can cost seconds when the set has grown at an area load: name the ones that do */
+      struct timespec t0, t1;
+      clock_gettime(CLOCK_MONOTONIC, &t0);
       [set commit];
+      clock_gettime(CLOCK_MONOTONIC, &t1);
+      double ms = (t1.tv_sec - t0.tv_sec) * 1000.0 + (t1.tv_nsec - t0.tv_nsec) / 1e6;
+      if (ms >= 5.0) fprintf(stderr, "kk residency: commit took %.1f ms\n", ms);
    }
 }
 
@@ -64,7 +70,13 @@ mtl_residency_set_request_residency(mtl_residency_set *residency_set)
 {
    @autoreleasepool {
       id<MTLResidencySet> set = (id<MTLResidencySet>)residency_set;
+      /* making resources resident can page them in, which can take seconds: name the ones that do */
+      struct timespec t0, t1;
+      clock_gettime(CLOCK_MONOTONIC, &t0);
       [set requestResidency];
+      clock_gettime(CLOCK_MONOTONIC, &t1);
+      double ms = (t1.tv_sec - t0.tv_sec) * 1000.0 + (t1.tv_nsec - t0.tv_nsec) / 1e6;
+      if (ms >= 5.0) fprintf(stderr, "kk residency: request took %.1f ms\n", ms);
    }
 }
 

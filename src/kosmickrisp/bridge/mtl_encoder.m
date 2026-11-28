@@ -12,6 +12,13 @@
 #include <Metal/MTL4RenderCommandEncoder.h>
 #include <Metal/MTLRenderPass.h>
 
+static MTL4VisibilityOptions kk_alias_vis(void)
+{
+   static int off = -1;
+   if (off < 0) off = getenv("MESA_KK_NO_ALIAS_VIS") ? 1 : 0;
+   return off ? 0 : MTL4VisibilityOptionResourceAlias;
+}
+
 /* Common encoder utils */
 void
 mtl_end_encoding(void *encoder)
@@ -31,9 +38,10 @@ mtl_barrier_after_stages(void *encoder, enum mtl_stages after_stages,
       /* TODO_KOSMICKRISP Expose visibility option since resource alias should only be required
        * if occlusion queries are used */
       [enc barrierAfterStages:(MTLStages)after_stages beforeQueueStages:(MTLStages)before_queue_stages
-           visibilityOptions:MTL4VisibilityOptionResourceAlias];
+           visibilityOptions:kk_alias_vis()];
    }
 }
+
 
 void
 mtl_barrier_after_encoder_stages(void *encoder, enum mtl_stages after_stages,
@@ -294,6 +302,7 @@ mtl_new_render_command_encoder_with_descriptor(
    @autoreleasepool {
       id<MTL4CommandBuffer> cmd = (id<MTL4CommandBuffer>)command_buffer;
       MTL4RenderPassDescriptor *desc = (MTL4RenderPassDescriptor *)descriptor;
+      if (getenv("MESA_KK_ENCODER_COUNT")) { static unsigned long ec; fprintf(stderr, "kkenc-count %lu\n", ++ec); }
       return [[cmd renderCommandEncoderWithDescriptor:desc] retain];
    }
 }

@@ -5,6 +5,7 @@
  * SPDX-License-Identifier: MIT
  */
 
+#include <stdlib.h>
 #include "kk_cmd_buffer.h"
 
 #include "kk_buffer.h"
@@ -26,6 +27,9 @@
 #include "vk_device.h"
 #include "vk_format.h"
 #include "vk_pipeline_layout.h"
+/* Counters the queue prints with a commit's span: how many encoders this command buffer began and how many barriers it
+   holds. Capturing Metal 4 is refused on this toolchain, so this is what can be counted from here. */
+uint32_t kk_counts_enc, kk_counts_bar;
 
 static void
 kk_descriptor_state_fini(struct kk_cmd_buffer *cmd,
@@ -269,6 +273,7 @@ cs_start_render(struct kk_cmd_buffer *cmd)
    /* Ensure no other active encoder, aka compute */
    cs_end(cmd);
 
+   kk_counts_enc++;
    cmd->metal.render = mtl_new_render_command_encoder_with_descriptor(
       cmd->metal.cmd_buf, state->render_pass_descriptor);
 
@@ -324,6 +329,7 @@ cs_get_compute(struct kk_cmd_buffer *cmd)
    }
 
    if (cmd->metal.compute == NULL) {
+      kk_counts_enc++;
       cmd->metal.compute = mtl_new_compute_command_encoder(cmd->metal.cmd_buf);
       mtl_compute_set_argument_table(cmd->metal.compute, cmd->argument_table);
       kk_encoder_update_debug(cmd, cmd->metal.compute);
@@ -461,6 +467,7 @@ VKAPI_ATTR void VKAPI_CALL
 kk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
                        const VkDependencyInfo *pDependencyInfo)
 {
+   kk_counts_bar++;
    VK_FROM_HANDLE(kk_cmd_buffer, cmd, commandBuffer);
 
    /* TODO_KOSMICKRISP Lighten barriers according to the actual requested
@@ -471,7 +478,9 @@ kk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
        * the barrier and if we are using depth/stencil or not, we may have to
        * break the render pass. See comment in kk_barrier_requires_encoder_split
        */
-      if (cmd->state.gfx.render.samples > 1 ||
+      static int always_split = -1;
+      if (always_split < 0) always_split = getenv("MESA_KK_ALWAYS_SPLIT") ? 1 : 0;
+      if (always_split || cmd->state.gfx.render.samples > 1 ||
           kk_barrier_requires_encoder_split(cmd, pDependencyInfo)) {
          kk_apply_attachment_store_ops(cmd, true);
          cs_end(cmd);
@@ -937,6 +946,10 @@ kk_apply_attachment_store_ops(struct kk_cmd_buffer *cmd, bool force_store)
    mtl_render_encoder *encoder = cs_get_render(cmd);
 
    force_store |= render->force_attachment_store;
+   /* MESA_KK_FORCE_STORE stores every attachment, whatever the Vulkan store op says. A target that is
+      sampled after a pass whose store op is NONE has undefined contents in Metal, and blocks of stale
+      colour are what that looks like. */
+   if (getenv("MESA_KK_FORCE_STORE")) force_store = true;
 
    for (uint32_t i = 0; i < render->color_att_count; i++) {
       uint32_t logical_index = cmd->state.gfx.render.color_map[i];
@@ -949,6 +962,13 @@ kk_apply_attachment_store_ops(struct kk_cmd_buffer *cmd, bool force_store)
 
          mtl_render_set_color_store_action(encoder, store_action,
                                            logical_index);
+         if (getenv("MESA_KK_PASS_LOG") && render->color_att[i].iview) {
+            /* what Metal is told about each colour attachment of every pass */
+            fprintf(stderr, "kk pass att %u: %ux%u load %d store %d -> mtl store %d\n", logical_index,
+                    render->color_att[i].iview->vk.image->extent.width,
+                    render->color_att[i].iview->vk.image->extent.height,
+                    (int)render->color_att[i].load_op, (int)render->color_att[i].store_op, (int)store_action);
+         }
       }
    }
    enum mtl_store_action depth_store_action = MTL_STORE_ACTION_UNKNOWN;

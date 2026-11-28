@@ -44,6 +44,11 @@ mtl_set_address(mtl_argument_table *table, uint64_t address, uint32_t binding)
 {
    @autoreleasepool {
       id<MTL4ArgumentTable> t = (id<MTL4ArgumentTable>)table;
+      struct timespec t0, t1;
+      clock_gettime(CLOCK_MONOTONIC, &t0);
       [t setAddress:address atIndex:binding];
+      clock_gettime(CLOCK_MONOTONIC, &t1);
+      double ms = (t1.tv_sec - t0.tv_sec) * 1000.0 + (t1.tv_nsec - t0.tv_nsec) / 1e6;
+      if (ms >= 5.0) fprintf(stderr, "kk set_address: %.1f ms at index %u\n", ms, binding);
    }
 }
