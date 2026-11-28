@@ -654,6 +654,11 @@ ti_type_to_msl_type(ti_type type, uint8_t bit_width, uint8_t num_components)
 {
    assert(type != TYPE_TEXTURE && "texture MSL type requires context");
 
+   /* A one-bit value is a bool, whatever the inference map decided its type was: a comparison the map guessed as float
+      would otherwise reach the float switch and assert on a length of 1 */
+   if (bit_width == 1)
+      return bool_names[num_components - 1];
+
    switch (type) {
    case TYPE_GENERIC_DATA:
    case TYPE_GENERIC_INT:
@@ -696,6 +701,16 @@ ti_type_to_msl_type(ti_type type, uint8_t bit_width, uint8_t num_components)
          return half_names[num_components - 1];
       case 32:
          return float_names[num_components - 1];
+      case 64: {
+         /* Apple GPUs have no fp64, and Metal refuses double in a graphics or compute function. Emulating the value in
+            32 bits keeps the shader compilable; the alternative was an assertion here and a shader that never builds */
+         static bool said;
+         if (!said) {
+            said = true;
+            fprintf(stderr, "kk: a 64-bit float is emulated as 32-bit (no fp64 on this GPU)\n");
+         }
+         return float_names[num_components - 1];
+      }
       default:
          assert(!"Bad float length");
       }
