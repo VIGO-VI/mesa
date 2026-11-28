@@ -2654,6 +2654,27 @@ msl_gather_info(struct nir_to_msl_ctx *ctx, struct nir_to_msl_options *options)
    }
 }
 
+/* Marks every value used as an if or a select condition. nir_foreach_use() does not report those for a def that a
+ * pass has left in a register, so the checks built on it say "same block" and the value is declared inline where it is
+ * first written; Metal then rejects every later condition read with "use of undeclared identifier". Walking the CF
+ * tree finds them regardless of what the use list says. */
+static void
+mark_conditions(nir_cf_node *node, bool *force)
+{
+   if (!node)
+      return;
+   if (node->type == nir_cf_node_if) {
+      nir_if *nif = nir_cf_node_as_if(node);
+      if (nif->condition.ssa)
+         force[nif->condition.ssa->index] = true;
+      foreach_list_typed(nir_cf_node, c, node, &nif->then_list) mark_conditions(c, force);
+      foreach_list_typed(nir_cf_node, c, node, &nif->else_list) mark_conditions(c, force);
+   } else if (node->type == nir_cf_node_loop) {
+      nir_loop *loop = nir_cf_node_as_loop(node);
+      foreach_list_typed(nir_cf_node, c, node, &loop->body) mark_conditions(c, force);
+   }
+}
+
 static void
 predeclare_ssa_values(struct nir_to_msl_ctx *ctx, nir_function_impl *impl)
 {
@@ -2662,6 +2683,26 @@ predeclare_ssa_values(struct nir_to_msl_ctx *ctx, nir_function_impl *impl)
       ctx->fold = calloc(impl->ssa_alloc, 1);
       ctx->fold_count = impl->ssa_alloc;
       ctx->inline_decl_count = impl->ssa_alloc;
+   }
+   bool *force_predeclare = calloc(impl->ssa_alloc ? impl->ssa_alloc : 1, 1);
+   if (force_predeclare) {
+      foreach_list_typed(nir_cf_node, node, node, &impl->body)
+         mark_conditions(node, force_predeclare);
+      /* a select's condition is the same hazard, written as cond ? a : b */
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_alu) continue;
+            nir_alu_instr *alu = nir_instr_as_alu(instr);
+            if (alu->op == nir_op_bcsel && alu->src[0].src.ssa)
+               force_predeclare[alu->src[0].src.ssa->index] = true;
+            /* Every bool a shader computes is a candidate condition. A use list that a pass has left in a register can
+               hide the read (the two scans above do not see it), and then Metal gets "use of undeclared identifier" for
+               a temporary first written in one block and read in another. Declaring every bool costs one local and
+               closes the class. */
+            if (alu->def.bit_size == 1)
+               force_predeclare[alu->def.index] = true;
+         }
+      }
    }
    nir_foreach_block(block, impl) {
       nir_foreach_instr(instr, block) {
@@ -2687,10 +2728,22 @@ predeclare_ssa_values(struct nir_to_msl_ctx *ctx, nir_function_impl *impl)
          default:
             continue;
          }
-         if (instr->type == nir_instr_type_alu && ctx->fold && def->index < ctx->fold_count &&
+         static int no_fold = -1;
+         if (no_fold < 0) no_fold = getenv("MESA_KK_NO_FOLD") != NULL;
+         if (!no_fold && instr->type == nir_instr_type_alu && ctx->fold && def->index < ctx->fold_count &&
              def->bit_size != 1 && !alu_fp_math_mode_pragma(ctx, nir_instr_as_alu(instr)) &&
              folds_into_use(ctx, def) && !fold_has_folded_src(ctx, nir_instr_as_alu(instr))) {
             ctx->fold[def->index] = 1;
+            continue;
+         }
+         if (def->index < ctx->inline_decl_count && force_predeclare[def->index]) {
+            const char *t = msl_type_for_def(ctx->types, def);
+            /* A bool the inference map left untyped still needs its declaration: without one the assignment later
+               fails with "use of undeclared identifier" */
+            if (t == NULL && def->bit_size == 1)
+               t = "bool";
+            if (t)
+               P_IND(ctx, "%s t%u = %s(0);\n", t, def->index, t);
             continue;
          }
          if (msl_def_is_texture(ctx, def)) {
