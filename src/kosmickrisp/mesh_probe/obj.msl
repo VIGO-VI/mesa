@@ -1,0 +1,7 @@
+#include <metal_stdlib>
+using namespace metal;
+[[object]] void obj_main(mesh_grid_properties mgp,
+                         uint tid [[thread_position_in_threadgroup]])
+{
+   if (tid == 0) mgp.set_threadgroups_per_grid(uint3(1, 1, 1));
+}
