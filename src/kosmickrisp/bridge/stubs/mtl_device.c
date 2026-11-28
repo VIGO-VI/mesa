@@ -114,6 +114,13 @@ mtl_device_timestamp_frequency(mtl_device *dev)
    return 0u;
 }
 
+uint32_t
+mtl_max_timestamp_counter_heap_entries(mtl_device *dev)
+{
+   (void)dev;
+   return 4096u;
+}
+
 mtl_counter_heap *
 mtl_new_timestamp_counter_heap(mtl_device *dev, uint32_t count)
 {

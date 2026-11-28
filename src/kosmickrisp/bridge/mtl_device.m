@@ -220,6 +220,16 @@ mtl_device_timestamp_frequency(mtl_device *dev)
    }
 }
 
+uint32_t
+mtl_max_timestamp_counter_heap_entries(mtl_device *dev)
+{
+   (void)dev;
+   /* An MTL4 timestamp counter heap holds at most 4096 entries: the device
+      answers anything larger with "entryCount must not be more than 4096",
+      and refuses 0. Fixed per device family rather than queryable. */
+   return 4096u;
+}
+
 mtl_counter_heap *
 mtl_new_timestamp_counter_heap(mtl_device *dev, uint32_t count)
 {
@@ -236,8 +246,8 @@ mtl_new_timestamp_counter_heap(mtl_device *dev, uint32_t count)
       [desc release];
 
       if (heap == nil) {
-         fprintf(stderr, "Failed to create timestamp counter heap: %s\n",
-                 error ? error.localizedDescription.UTF8String : "unknown");
+         fprintf(stderr, "Failed to create timestamp counter heap of %u entries: %s\n",
+                 count, error ? error.localizedDescription.UTF8String : "unknown");
          return NULL;
       }
 

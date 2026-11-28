@@ -17,6 +17,9 @@ struct kk_ts_state {
     * sampled into this heap and later resolved into `bo` (see kk_query_pool.c).
     * NULL for non-timestamp pools. */
    mtl_counter_heap *heap;
+   /* entries the heap was created with: a pool larger than the device maximum
+      gets the maximum, and the queries past it keep their zero */
+   uint32_t heap_entries;
 };
 
 struct kk_oq_state {
