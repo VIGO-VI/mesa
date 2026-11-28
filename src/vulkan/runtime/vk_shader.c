@@ -258,6 +258,18 @@ vk_shader_to_nir(struct vk_device *device,
    struct spirv_to_nir_options spirv_options =
       ops->get_spirv_options(device->physical, stage, rs);
 
+   {   /* MESA_KK_DUMP_SPIRV=dir writes the SPIR-V this runtime generated for each shader, numbered in the same order
+          as the driver's MESA_KK_DUMP_NIR / MESA_KK_DUMP_MSL dumps, so one module can be compiled through two emitters
+          and compared. Diagnostic only. */
+      const char *spvdir = getenv("MESA_KK_DUMP_SPIRV");
+      if (spvdir && info->pCode && info->codeSize) {
+         static unsigned spvseq;
+         char path[1024];
+         snprintf(path, sizeof path, "%s/%03u.spv", spvdir, spvseq++);
+         FILE *f = fopen(path, "wb");
+         if (f) { fwrite(info->pCode, 1, info->codeSize, f); fclose(f); }
+      }
+   }
    nir_shader *nir = vk_spirv_to_nir(device,
                                      info->pCode, info->codeSize,
                                      stage, info->pName,

@@ -214,8 +214,24 @@ vk_pipeline_shader_stage_to_nir(struct vk_device *device,
                                      spirv_options, nir_options,
                                      false /* internal */,
                                      mem_ctx);
-   if (nir == NULL)
+   if (nir == NULL) {
+      /* Diagnostic: names the stage and entry point of a module spirv_to_nir refused. MESA_KK_DUMP_SPIRV=dir also
+         writes the module, so the construct it refused can be read back with spirv-val and spirv-dis */
+      const char *dump_dir = getenv("MESA_KK_DUMP_SPIRV");
+      char path[1024] = "(not dumped)";
+      if (dump_dir != NULL) {
+         static unsigned failed_seq;
+         snprintf(path, sizeof path, "%s/pipeline-fail-%03u.spv", dump_dir, failed_seq++);
+         FILE *dump_file = fopen(path, "wb");
+         if (dump_file != NULL) {
+            fwrite(spirv_data, 1, spirv_size, dump_file);
+            fclose(dump_file);
+         }
+      }
+      fprintf(stderr, "kk: spirv_to_nir failed for stage %u (VkShaderStageFlagBits %#x, entry \"%s\"): %s (%u bytes)\n",
+              (unsigned)stage, (unsigned)info->stage, info->pName ? info->pName : "?", path, spirv_size);
       return vk_errorf(device, VK_ERROR_UNKNOWN, "spirv_to_nir failed");
+   }
 
    vk_set_subgroup_size(
       nir, properties->subgroupSize, properties->minSubgroupSize,

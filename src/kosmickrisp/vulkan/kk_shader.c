@@ -5,7 +5,9 @@
  * SPDX-License-Identifier: MIT
  */
 
+#include <stdlib.h>
 #include "kk_shader.h"
+#include "util/os_time.h"
 
 #include "kk_cmd_buffer.h"
 #include "kk_debug.h"
@@ -1030,7 +1032,34 @@ kk_compile_msl(struct kk_physical_device *pdev, nir_shader *nir,
       }
    }
 
+   /* MESA_KK_DUMP_NIR=dir writes the same shader's NIR beside its MSL (MESA_KK_DUMP_MSL), same number, so a
+      scoping bug in the generated text can be read against the IR that produced it. */
+   {
+      const char *nirdir = getenv("MESA_KK_DUMP_NIR");
+      if (nirdir) {
+         static unsigned nseq;
+         char path[1024];
+         snprintf(path, sizeof path, "%s/%03u-nir.txt", nirdir, nseq++);
+         FILE *f = fopen(path, "w");
+         if (f) { nir_print_shader(nir, f); fclose(f); }
+      }
+   }
    data->code = nir_to_msl(nir, &translate_options);
+   if (!data->code)
+      fprintf(stderr, "kk compile: nir_to_msl returned nothing for stage %u\n", (unsigned)nir->info.stage);
+   /* MESA_KK_DUMP_MSL=dir writes the MSL of every compiled shader there, named by its hash: the only way
+      to read what this driver hands Metal without a capture. */
+   {
+      const char *dumpdir = getenv("MESA_KK_DUMP_MSL");
+      if (dumpdir && data->code) {
+         static unsigned seq;
+         char path[1024];
+         snprintf(path, sizeof path, "%s/%03u-%s.msl", dumpdir, seq++,
+                  nir->info.name && nir->info.name[0] ? nir->info.name : "shader");
+         FILE *f = fopen(path, "w");
+         if (f) { fputs(data->code, f); fclose(f); }
+      }
+   }
    const char *entrypoint_name = nir_shader_get_entrypoint(nir)->function->name;
 
    /* We need to steal so it doesn't get destroyed with the nir. Needs to happen
@@ -1248,7 +1277,10 @@ nir_opts(nir_shader *nir, void *data)
       NIR_PASS(progress, nir, nir_opt_constant_folding);
 
       NIR_PASS(progress, nir, nir_opt_undef);
-      NIR_PASS(progress, nir, nir_opt_loop_unroll);
+      /* MESA_KK_NO_UNROLL=1 keeps loops looped: one cooperative-matrix kernel unrolled into 104,776 lines of MSL with
+         2,744 live simdgroup matrices, which spills and runs ten seconds for 169 workgroups */
+      if (!getenv("MESA_KK_NO_UNROLL"))
+         NIR_PASS(progress, nir, nir_opt_loop_unroll);
    } while (progress);
 }
 
@@ -1287,11 +1319,26 @@ kk_compile_compute_pipeline(struct kk_device *device,
 {
    struct kk_physical_device *pdev = kk_device_physical(device);
 
+   {   /* MESA_KK_DUMP_MSL also captures compute pipelines here, which is where the game's compute MSL actually passes */
+      const char *dir = getenv("MESA_KK_DUMP_MSL");
+      if (dir && data && data->code) {
+         static unsigned seq;
+         char path[1024];
+         const char *k = getenv("SNX_CS_CURRENT_KEY");
+         snprintf(path, sizeof path, "%s/kk-compute-%s-%03u-%u.msl", dir, k ? k : "none", seq++, local_size_threads);
+         FILE *f = fopen(path, "w");
+         if (f) { fputs(data->code, f); fclose(f); }
+      }
+   }
+
    mtl_library *library = mtl_new_library(
       device->mtl_compiler_handle, data->code, pdev->info.msl_version,
       MTL_MATH_MODE_FAST, MTL_MATH_FLOATING_POINT_FUNCTIONS_FAST);
-   if (library == NULL)
+   if (library == NULL) {
+      fprintf(stderr, "kk compile: mtl_new_library failed for compute, %zu bytes of MSL\n",
+              data->code ? strlen(data->code) : 0);
       return VK_ERROR_INVALID_SHADER_NV;
+   }
 
    mtl_function_descriptor *function =
       mtl_new_library_function_descriptor(library, data->entrypoint_name);
@@ -1300,8 +1347,12 @@ kk_compile_compute_pipeline(struct kk_device *device,
    mtl_release(function);
    mtl_release(library);
 
-   if (pipeline == NULL)
+   if (pipeline == NULL) {
+      fprintf(stderr, "kk compile: mtl_new_compute_pipeline_state failed (local %u, msl %zu bytes, entry %s)\n",
+              local_size_threads, data->code ? strlen(data->code) : 0,
+              data->entrypoint_name ? data->entrypoint_name : "?");
       return VK_ERROR_INVALID_SHADER_NV;
+   }
 
    *pipe = pipeline;
 
@@ -1716,6 +1767,8 @@ kk_compile_shaders(struct vk_device *device, uint32_t shader_count,
    const struct vk_pipeline_robustness_state *vertex_robustness = &rs_none;
    for (uint32_t i = 0u; i < shader_count; ++i) {
       const struct vk_shader_compile_info *info = &infos[i];
+      if (getenv("MESA_KK_LOG_STAGES"))
+         fprintf(stderr, "kk compile_shaders stage %u\n", (unsigned)info->stage);
       nir_shader *nir = info->nir;
 
       /* Stages before the tessellator or a GS run as compute */
@@ -1790,6 +1843,18 @@ kk_compile_shaders(struct vk_device *device, uint32_t shader_count,
     * 2. Graphics with all stages (since we don't support GPL nor shader
     * objects for now). This will be addressed later.
     */
+   {
+      static unsigned long traced;
+      bool meshish = shaders[0] != NULL && shaders[0]->vk.stage >= MESA_SHADER_TASK;
+      if (traced++ < 400 || meshish) {
+         fprintf(stderr, "kk: compile_shaders count %u total %u stages:", shader_count, total_shaders);
+         for (uint32_t k = 0; k < shader_count; k++) {
+            if (shaders[k] == NULL) { fprintf(stderr, " nil"); continue; }
+            fprintf(stderr, " %d", (int)shaders[k]->vk.stage);
+         }
+         fprintf(stderr, "\n");
+      }
+   }
    if (shaders[0]->vk.stage == MESA_SHADER_COMPUTE) {
       struct kk_shader *s = shaders[0];
       uint32_t local_size_threads = s->info.cs.local_size.x *

@@ -2552,6 +2552,21 @@ nir_to_msl(nir_shader *shader, struct nir_to_msl_options *options)
    emit_output_return(&ctx, shader);
    ctx.indentlevel--;
    P(&ctx, "}\n");
+   /* MESA_KK_PAIR=dir writes this shader's MSL and its IR under the same number, so a scoping error in the text can
+      be read against the IR that produced it without guessing which shader is which. */
+   {
+      const char *dir = getenv("MESA_KK_PAIR");
+      if (dir) {
+         static unsigned seq;
+         char path[1024];
+         FILE *f;
+         snprintf(path, sizeof path, "%s/%03u.msl", dir, seq);
+         if ((f = fopen(path, "w"))) { fputs(ctx.text->buf, f); fclose(f); }
+         snprintf(path, sizeof path, "%s/%03u.nir", dir, seq);
+         if ((f = fopen(path, "w"))) { nir_print_shader(shader, f); fclose(f); }
+         seq++;
+      }
+   }
    char *ret = ctx.text->buf;
    _mesa_hash_table_destroy(ctx.types, NULL);
    ralloc_steal(options->mem_ctx, ctx.text->buf);
