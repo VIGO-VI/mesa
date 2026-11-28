@@ -1949,12 +1949,7 @@ emit_cmat_locals(struct nir_to_msl_ctx *ctx, nir_function_impl *impl)
 static void
 emit_def_assign_start(struct nir_to_msl_ctx *ctx, nir_def *def)
 {
-   if (ctx->inline_decl && def->index < ctx->inline_decl_count && ctx->inline_decl[def->index]) {
-      const char *type = msl_type_for_def(ctx->types, def);
-      P_IND(ctx, "%s t%u = ", type, def->index);
-   } else {
-      P_IND(ctx, "t%u = ", def->index);
-   }
+   P_IND(ctx, "t%u = ", def->index);
 }
 
 static bool
