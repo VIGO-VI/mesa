@@ -462,7 +462,8 @@ mtl_draw_indexed_primitives(mtl_render_encoder *encoder,
 {
    @autoreleasepool {
       id<MTL4RenderCommandEncoder> enc = (id<MTL4RenderCommandEncoder>)encoder;
-      MTLIndexType ndx_type = (MTLIndexType)index_type;
+      /* Metal has UInt16 (0) and UInt32 (1) only, which are the caller's VkIndexType values for UINT16 and UINT32 */
+      MTLIndexType ndx_type = index_type == 1 ? MTLIndexTypeUInt32 : MTLIndexTypeUInt16;
       MTLPrimitiveType primitive = (MTLPrimitiveType)primitve_type;
       [enc drawIndexedPrimitives:primitive
                       indexCount:index_count
@@ -497,7 +498,8 @@ mtl_draw_indexed_primitives_indirect(mtl_render_encoder *encoder,
    @autoreleasepool {
       id<MTL4RenderCommandEncoder> enc = (id<MTL4RenderCommandEncoder>)encoder;
       MTLPrimitiveType type = (MTLPrimitiveType)primitve_type;
-      MTLIndexType ndx_type = (MTLIndexType)index_type;
+      /* Metal has UInt16 (0) and UInt32 (1) only, which are the caller's VkIndexType values for UINT16 and UINT32 */
+      MTLIndexType ndx_type = index_type == 1 ? MTLIndexTypeUInt32 : MTLIndexTypeUInt16;
       [enc drawIndexedPrimitives:type
                        indexType:ndx_type
                      indexBuffer:index_addr
