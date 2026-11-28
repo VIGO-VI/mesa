@@ -42,6 +42,12 @@ mtl_new_library(mtl_compiler *compiler, const char *src,
 {
    @autoreleasepool {
       id<MTL4Compiler> comp = (id<MTL4Compiler>)compiler;
+      /* A shader the emitter could not write has no source. Building an NSString from NULL is a crash, and a shader
+         Metal refuses must be a Vulkan error the caller can report */
+      if (src == NULL || src[0] == '\0') {
+         fprintf(stderr, "mtl: no MSL source to compile\n");
+         return NULL;
+      }
       NSString *ns_src = [NSString stringWithCString:src encoding:NSASCIIStringEncoding];
 
       MTLCompileOptions *opts = [[MTLCompileOptions new] autorelease];
