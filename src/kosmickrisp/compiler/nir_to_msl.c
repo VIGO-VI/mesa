@@ -2744,7 +2744,8 @@ nir_to_msl(nir_shader *shader, struct nir_to_msl_options *options)
    ctx.indentlevel++;
 
    /* KK_WORKAROUND_19 */
-   if (!(ctx.disabled_workarounds & BITFIELD64_BIT(19))) {
+   if (!(ctx.disabled_workarounds & BITFIELD64_BIT(19)) &&
+       shader->info.stage != MESA_SHADER_MESH) {
       P_IND(&ctx, "/* KK_WORKAROUND_19 */\n");
       P_IND(&ctx, "if (buf0.contents[0] == 0xFFFFFFFFFFFFFFFFul) {\n"
                   "    kk_wa19_tg[0] = 1u;\n"
