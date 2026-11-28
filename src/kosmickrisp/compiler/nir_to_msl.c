@@ -866,6 +866,23 @@ src_to_packed_load(struct nir_to_msl_ctx *ctx, nir_src *src,
    P(ctx, ")");
 }
 
+/* A vector cast to packed_<type> has an alignment of one component, so Metal
+ * splits every load through it into one load for each component: 4 loads for a
+ * 4-component vector where an aligned cast needs 1. A constant offset that is a
+ * multiple of the vector's own alignment has no such need, so it takes the
+ * non-packed type and one load. Measured on a 4-component load: 4 loads with
+ * packed_uint4, 1 with uint4. */
+static bool
+offset_keeps_alignment(nir_src *offset, uint32_t component_count)
+{
+   if (component_count < 2)
+      return true;
+   if (!nir_src_is_const(*offset))
+      return false;
+   const uint32_t align = component_count * 4u;
+   return (nir_src_as_uint(*offset) & (align - 1u)) == 0;
+}
+
 /* Non-packed types have stricter alignment requirements that packed types.
  * This helps us cast the pointer to a packed type and then it builds the
  * non-packed type for Metal usage.
@@ -877,6 +894,8 @@ src_to_packed_load_offset(struct nir_to_msl_ctx *ctx, nir_src *src,
 {
    if (component_count == 1) {
       P(ctx, "*(%s %s*)((", addressing, type);
+   } else if (offset_keeps_alignment(offset, component_count)) {
+      P(ctx, "%s(*(%s %s*)(", type, addressing, type);
    } else {
       P(ctx, "%s(*(%s packed_%s*)(", type, addressing, type);
    }
